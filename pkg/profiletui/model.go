@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"os"
 	"os/signal"
@@ -71,6 +72,16 @@ func Run(ctx context.Context, model *Model, ownership SignalOwnership) error {
 	}
 	if model == nil {
 		model = newModel(treeNodes{{Label: "empty"}})
+	}
+	if model.fileName == "" {
+		// Fallback: extract basename from summary "file=xxx.collapsed" if present.
+		if idx := strings.Index(model.summary, "file="); idx >= 0 {
+			rest := model.summary[idx+5:]
+			if sp := strings.IndexByte(rest, ' '); sp > 0 {
+				rest = rest[:sp]
+			}
+			model.fileName = strings.TrimSpace(rest)
+		}
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -138,16 +149,22 @@ type Model struct {
 	exactSearch bool
 
 	// Timeline state (present only when a companion .tl file was loaded).
-	tl           *Timeline
-	tlBuckets    int
-	tlGear       int // 1=coarse (50 steps), 2=standard (200 steps), 3=fine (800 steps or sample interval)
-	tlLo, tlHi   int
-	tlCPUFilter  int     // -1 = all CPUs
-	tlAnchorLeft bool    // false: adjust right edge by default; true: adjust left edge
-	tlCols       []int64 // per-bucket totals for the histogram
-	baseSummary  string
-	ctx          context.Context
-	colorScheme  ColorScheme
+	tl             *Timeline
+	tlBuckets      int
+	tlGear         int // 1=coarse (50 steps), 2=standard (200 steps), 3=fine (800 steps or sample interval)
+	tlLo, tlHi     int
+	tlCPUFilter    int     // -1 = all CPUs
+	tlAnchorLeft   bool    // false: adjust right edge by default; true: adjust left edge
+	tlCols         []int64 // per-bucket totals for the histogram
+	baseSummary    string
+	ctx            context.Context
+	colorScheme    ColorScheme
+	clipOut        io.Writer // defaults to os.Stdout in Run; injectable for tests
+	lastCopied     string    // last full path copied via 'p' (for status feedback & tests)
+	copyNotice     string    // transient status note shown in footer after copy
+	tlRangeSamples int64     // sample count in selected time/CPU window
+	lang           int       // langZH (default) or langEN; toggled with 'l'
+	fileName       string    // name of the currently opened .collapsed file
 }
 
 // newModel takes ownership of nodes in preorder.
@@ -183,9 +200,51 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) { //nolint:gocritic // U
 	return m, cmd
 }
 
+func (m *Model) copySelectedPath() {
+	full := ""
+	if m.view == viewTopTable && m.topTable != nil {
+		if len(m.topTable.rows) > 0 && m.topTable.cursor >= 0 && m.topTable.cursor < len(m.topTable.rows) {
+			full = m.topTable.rows[m.topTable.cursor].name
+		}
+	} else if n := m.selectedNode(); n != nil {
+		// Copy full unescaped path (labels joined by " > "), never the truncated display string.
+		labels := make([]string, 0, 16)
+		for cur := n; cur != nil; cur = cur.Parent {
+			labels = append(labels, cur.Label)
+		}
+		slices.Reverse(labels)
+		full = strings.Join(labels, " > ")
+	}
+	if full == "" {
+		return
+	}
+	m.lastCopied = full
+	w := m.clipOut
+	if w == nil {
+		w = os.Stdout
+	}
+	if err := writeOSC52Clipboard(w, full); err != nil {
+		m.copyNotice = m.txt("复制失败: ", "copy failed: ") + err.Error()
+		return
+	}
+	m.copyNotice = m.txt(fmt.Sprintf("已复制完整路径 (%d 字符)", len([]rune(full))), fmt.Sprintf("copied full path (%d chars)", len([]rune(full))))
+}
+
 func (m *Model) updateKey(key tea.KeyMsg) tea.Cmd {
 	name := key.String()
+	m.copyNotice = ""
 	switch name {
+	case "p":
+		m.copySelectedPath()
+		return nil
+	case "l":
+		if m.lang == langEN {
+			m.lang = langZH
+		} else {
+			m.lang = langEN
+		}
+		m.copyNotice = m.txt("已切换为中文", "Language: English")
+		return nil
 	case "q", "ctrl+c", "esc":
 		m.quitting = true
 		return tea.Quit
@@ -219,7 +278,7 @@ func (m *Model) updateKey(key tea.KeyMsg) tea.Cmd {
 	}
 
 	switch name {
-	case "right", "l":
+	case "right":
 		m.moveHorizontal(1)
 	case "left", "h":
 		m.moveHorizontal(-1)
@@ -244,7 +303,7 @@ func (m *Model) AttachTimeline(tl *Timeline) {
 	m.ctx = context.Background()
 	m.tl = tl
 	m.tlCPUFilter = -1
-	m.tlGear = 2
+	m.tlGear = 1 // Default to coarse step (T/50); 2 = standard (T/200), 3 = fine (10ms)
 	m.tlBuckets = 800
 	m.tlLo, m.tlHi = 0, m.tlBuckets-1
 	m.tlCols = tl.BucketTotals(m.tlBuckets)
@@ -284,7 +343,8 @@ func (m *Model) applyTimelineWindow() {
 	entries := m.tl.WindowEntries(m.tlLo, m.tlHi, m.tlBuckets, cpus)
 	if len(entries) == 0 {
 		// Keep the previous tree when a selected window happens to have zero samples.
-		m.summary = fmt.Sprintf("  window=EMPTY (no samples in selected range)")
+		m.summary = "  window=EMPTY (no samples in selected range)"
+		m.tlRangeSamples = 0
 		return
 	}
 
@@ -306,9 +366,15 @@ func (m *Model) applyTimelineWindow() {
 	if err != nil || newM == nil {
 		return
 	}
-	// Preserve view mode, search and zoom-by-label across window updates.
+	// Preserve view mode, search, zoom-by-label and selected frame across window updates
+	// so CPU / time-window / step changes update value/self/focus for the selected node.
 	curView := m.view
 	lastSearch, exact := m.lastSearch, m.exactSearch
+	prevSelPath := m.selectedFrameLabels()
+	prevTopName := ""
+	if m.topTable != nil && m.view == viewTopTable && m.topTable.cursor >= 0 && m.topTable.cursor < len(m.topTable.rows) {
+		prevTopName = m.topTable.rows[m.topTable.cursor].name
+	}
 	ttSortTotal := false
 	if m.topTable != nil {
 		ttSortTotal = m.topTable.sortByTotal
@@ -320,6 +386,7 @@ func (m *Model) applyTimelineWindow() {
 	if m.topTable != nil {
 		m.topTable.sortByTotal = ttSortTotal
 		m.topTable.sortRows()
+		m.restoreTopCursor(prevTopName)
 	}
 	m.view = curView
 	m.lastSearch = lastSearch
@@ -327,6 +394,9 @@ func (m *Model) applyTimelineWindow() {
 	m.focusOn(m.tree.root())
 	if m.lastSearch != "" {
 		m.selectFirstMatch()
+	}
+	if len(prevSelPath) > 0 {
+		m.restoreSelectedByLabels(prevSelPath)
 	}
 
 	n0, n1 := m.tlWindowNanoseconds()
@@ -341,6 +411,7 @@ func (m *Model) applyTimelineWindow() {
 		cpuStr = fmt.Sprintf("CPU %d", m.tlCPUFilter)
 	}
 	m.summary = fmt.Sprintf("  %s..%s (%.2fs) %s  samples=%d", tStart, tEnd, float64(n1-n0)/1e9, cpuStr, total)
+	m.tlRangeSamples = total
 }
 
 func (m *Model) updateTimelineKey(name string) (bool, tea.Cmd) {
@@ -360,13 +431,13 @@ func (m *Model) updateTimelineKey(name string) (bool, tea.Cmd) {
 	case "tab":
 		m.tlAnchorLeft = !m.tlAnchorLeft
 		return true, nil
-	case ",":
+	case "[", ",":
 		m.moveTLEdge(-1)
-	case ".":
+	case "]", ".":
 		m.moveTLEdge(1)
-	case "<":
+	case "{", "<", "shift+[":
 		m.shiftTL(-1)
-	case ">":
+	case "}", ">", "shift+]":
 		m.shiftTL(1)
 	case "+", "=":
 		st := m.tlStepBuckets()
@@ -663,6 +734,95 @@ func (m *Model) nextMatch() {
 		if m.matches[m.visible[index]] {
 			m.cursor = index
 			m.ensureCursorVisible()
+			return
+		}
+	}
+}
+
+// selectedFrameLabels returns labels from root to the currently selected node.
+func (m *Model) selectedFrameLabels() []string {
+	if m.view == viewTopTable {
+		return nil
+	}
+	n := m.selectedNode()
+	if n == nil {
+		return nil
+	}
+	var out []string
+	for cur := n; cur != nil; cur = cur.Parent {
+		out = append(out, cur.Label)
+	}
+	slices.Reverse(out)
+	return out
+}
+
+func (m *Model) restoreSelectedByLabels(labels []string) {
+	cur := m.tree.root()
+	if cur == nil || len(labels) == 0 || cur.Label != labels[0] {
+		return
+	}
+	depth := 0
+	for depth+1 < len(labels) {
+		lbl := labels[depth+1]
+		var next *Node
+		for _, ch := range cur.Children {
+			if ch.Label == lbl {
+				next = ch
+				break
+			}
+		}
+		if next == nil {
+			// Selected frame has no samples in this window/CPU filter: keep it selected via
+			// zero-value chain nodes attached right after its deepest existing ancestor in preorder
+			// so cursor position and keyboard navigation stay consistent.
+			m.insertPlaceholderChain(cur, labels[depth+1:])
+			return
+		}
+		cur = next
+		depth++
+	}
+	for i, n := range m.visible {
+		if n == cur {
+			m.cursor = i
+			m.ensureCursorVisible()
+			return
+		}
+	}
+}
+
+func (m *Model) insertPlaceholderChain(parent *Node, labels []string) {
+	if parent == nil || len(labels) == 0 {
+		return
+	}
+	chain := make([]*Node, 0, len(labels))
+	cur := parent
+	for _, lbl := range labels {
+		n := &Node{Label: lbl, Level: cur.Level + 1, Parent: cur}
+		cur.Children = append(cur.Children, n)
+		chain = append(chain, n)
+		cur = n
+	}
+	// Find parent's index in m.visible and splice chain immediately after it (preorder).
+	idx := slices.Index(m.visible, parent)
+	if idx < 0 {
+		return
+	}
+	updated := make([]*Node, 0, len(m.visible)+len(chain))
+	updated = append(updated, m.visible[:idx+1]...)
+	updated = append(updated, chain...)
+	updated = append(updated, m.visible[idx+1:]...)
+	m.visible = updated
+	m.cursor = idx + len(chain)
+	m.ensureCursorVisible()
+}
+
+func (m *Model) restoreTopCursor(name string) {
+	if m.topTable == nil || name == "" {
+		return
+	}
+	for i, r := range m.topTable.rows {
+		if r.name == name {
+			m.topTable.cursor = i
 			return
 		}
 	}

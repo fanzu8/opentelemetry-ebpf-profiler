@@ -88,6 +88,7 @@ func BuildModelFromCollapsedWithScheme(ctx context.Context, path string, scheme 
 	m, err := tree.BuildProfileModel("samples", summary)
 	if m != nil {
 		m.colorScheme = scheme
+		m.fileName = filepathBase(path)
 	}
 	return m, err
 }

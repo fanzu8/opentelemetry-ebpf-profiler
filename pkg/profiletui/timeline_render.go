@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,9 +12,11 @@ import (
 
 var tlBarChars = []rune{' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
 
-// renderTimelineBars renders a 3-line time histogram + continuous selection marker + hint row.
+// renderTimelineBars renders the 4-row timeline graphic:
+// separator line, histogram, full-width bracket line, tick labels.
 func (m *Model) renderTimelineBars() string {
-	width := max(m.safeWidth()-2, 10)
+	w := m.safeWidth()
+	width := max(w-2, 10)
 	nb := m.tlBuckets
 	if nb <= 0 {
 		nb = 1
@@ -44,18 +47,39 @@ func (m *Model) renderTimelineBars() string {
 		}
 	}
 
-	// Color histogram runs: outside selection in dim grey, inside selection in bright blue.
+	// Selected range is bright blue; unselected parts are white (255) on all lines + histogram.
 	selStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true)
-	outStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+	outStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("255"))
+
+	// Column-aligned span in [0, colsSpan]: map selection buckets [tlLo, tlHi] consistently.
+	colsSpan := max(w-2, 10)
+	lo, hi := m.tlLo, m.tlHi
+	if lo < 0 {
+		lo = 0
+	}
+	if hi < lo {
+		hi = lo
+	}
+	if lo >= nb {
+		lo = nb - 1
+	}
+	if hi >= nb {
+		hi = nb - 1
+	}
+	if lo > hi {
+		lo = hi
+	}
+	inRange := func(col, totalCols int) bool {
+		b := col * nb / max(totalCols, 1)
+		return b >= lo && b <= hi
+	}
 
 	var histOut strings.Builder
-	for x := 0; x < width; {
-		inSel := (x*nb/width) >= m.tlLo && (x*nb/width) <= m.tlHi
+	for x := 0; x < colsSpan; {
+		selFlag := inRange(x, colsSpan)
 		j := x + 1
-		for j < width {
-			bc := j * nb / width
-			nextIn := bc >= m.tlLo && bc <= m.tlHi
-			if nextIn != inSel {
+		for j < colsSpan {
+			if inRange(j, colsSpan) != selFlag {
 				break
 			}
 			j++
@@ -74,7 +98,7 @@ func (m *Model) renderTimelineBars() string {
 			}
 			seg = append(seg, tlBarChars[idx])
 		}
-		if inSel {
+		if selFlag {
 			histOut.WriteString(selStyle.Render(string(seg)))
 		} else {
 			histOut.WriteString(outStyle.Render(string(seg)))
@@ -82,49 +106,140 @@ func (m *Model) renderTimelineBars() string {
 		x = j
 	}
 
-	// Continuous selection line using plain ASCII so no glyph width or background seams appear.
-	mark := make([]byte, width)
+	// Bracket line: same selection coloring ([ ] ==== in blue, surrounding dashes in white).
+	bw := max(w, 4)
+	lPos := max(0, min(lo*bw/nb, bw-1))
+	rPos := max(0, min((hi+1)*bw/nb-1, bw-1))
+	if rPos < lPos {
+		rPos = lPos
+	}
+	mark := make([]byte, bw)
 	for i := range mark {
 		mark[i] = '-'
-	}
-	lPos := m.tlLo * width / nb
-	rPos := (m.tlHi+1)*width/nb - 1
-	if lPos >= width {
-		lPos = width - 1
-	}
-	if rPos >= width {
-		rPos = width - 1
-	}
-	if lPos > rPos {
-		lPos = rPos
 	}
 	mark[lPos] = '['
 	mark[rPos] = ']'
 	for i := lPos + 1; i < rPos; i++ {
 		mark[i] = '='
 	}
-	selLine := selStyle.Render(" " + string(mark))
+	var selLineB strings.Builder
+	selLineB.WriteString(outStyle.Render(string(mark[:lPos])))
+	selLineB.WriteString(selStyle.Render(string(mark[lPos : rPos+1])))
+	selLineB.WriteString(outStyle.Render(string(mark[rPos+1:])))
+	selLine := selLineB.String()
 
-	selMode := "right edge"
-	if m.tlAnchorLeft {
-		selMode = "left edge"
+	// Top separator line follows the exact same selection: blue for selected range, white outside.
+	var sepB strings.Builder
+	sepCols := w
+	for x := 0; x < sepCols; {
+		selFlag := inRange(x, sepCols)
+		j := x + 1
+		for j < sepCols && inRange(j, sepCols) == selFlag {
+			j++
+		}
+		part := strings.Repeat("-", j-x)
+		if selFlag {
+			sepB.WriteString(selStyle.Render(part))
+		} else {
+			sepB.WriteString(outStyle.Render(part))
+		}
+		x = j
 	}
+
 	// Time tick labels at left / middle / right so sparse stretches are easy to read.
 	tStart := time.Unix(0, m.tl.T0).Format("15:04:05.000")
 	tMid := time.Unix(0, m.tl.T0+m.tl.span()/2).Format("15:04:05.000")
 	tEnd := time.Unix(0, m.tl.T1).Format("15:04:05.000")
-	ticks := leftCenterRight(tStart, tMid, tEnd, width)
-	gearName := "2:std"
-	switch m.tlGear {
-	case 1:
-		gearName = "1:coarse"
-	case 3:
-		gearName = "3:fine"
-	}
-	hint := fmt.Sprintf(" timeline: 1/2/3 step=%s  tab edge(%s)  ,/. move  </> shift  +/- size  c cpu  0 reset", gearName, selMode)
-	return " " + histOut.String() + "\n" + selLine + "\n " + ticks + "\n" + ansi.Truncate(hint, m.safeWidth(), "") + "\n"
+	ticks := leftCenterRight(tStart, tMid, tEnd, colsSpan)
+	return sepB.String() + "\n " + histOut.String() + "\n" + selLine + "\n " + ticks + "\n"
 }
 
+func (m *Model) timelineControlLine() string {
+	var toks []string
+	if m.isEN() {
+		toks = []string{
+			"Step(1/2/3)", "Left([)", "Right(])", "ShiftL({)", "ShiftR(})",
+			"Edge(tab)", "Zoom(+/-)",
+		}
+	} else {
+		toks = []string{
+			"步长(1/2/3)", "左([)", "右(])", "左移({)", "右移(})",
+			"调左/右(tab)", "缩放(+/-)",
+		}
+	}
+	prefix := m.txt("时间轴: ", "Time: ")
+	return ansi.Truncate(prefix+strings.Join(toks, "; ")+";", m.safeWidth(), ";")
+}
+
+// statusLineText renders:
+// 状态: 时间范围: <t0> ~ <t1> (<dur>s); 视图=火焰图; 步长: 粗/标/细; CPU: 全部; samples=N
+// Active gear is highlighted in blue (plain text stays 粗/标/细).
+func (m *Model) statusLineText() string {
+	sep := m.txt("; ", "; ")
+	prefix := m.txt("状态: ", "State: ") + m.txt("时间范围: ", "Range: ")
+	if !m.TLActive() {
+		s := m.txt("状态: 视图=", "State: View=") + m.viewDisplayName() + sep
+		// Non-timeline captures have no per-window range; show summary info (file/stacks).
+		return s + strings.TrimSpace(m.summary)
+	}
+	n0, n1 := m.tlWindowNanoseconds()
+	tStart := time.Unix(0, n0).Format("15:04:05.000")
+	tEnd := time.Unix(0, n1).Format("15:04:05.000")
+	gearStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true)
+	rangePart := gearStyle.Render(fmt.Sprintf("%s ~ %s (%.2fs)", tStart, tEnd, float64(n1-n0)/1e9))
+	plain := m.txt("粗/标/细", "粗/标/细")
+	if m.isEN() {
+		plain = "Coarse/Std/Fine"
+	}
+	styled := plain
+	switch m.tlGear {
+	case 2:
+		// Highlight 标 / Std
+		a, b, c := splitGearLabels(plain)
+		styled = a + "/" + gearStyle.Render(b) + "/" + c
+	case 3:
+		a, b, c := splitGearLabels(plain)
+		styled = a + "/" + b + "/" + gearStyle.Render(c)
+	default:
+		a, b, c := splitGearLabels(plain)
+		styled = gearStyle.Render(a) + "/" + b + "/" + c
+	}
+
+	cpuLabel := m.txt("全部", "all")
+	if m.tlCPUFilter >= 0 {
+		cpuLabel = strconv.Itoa(m.tlCPUFilter)
+	}
+
+	parts := []string{
+		rangePart,
+		m.txt("视图=", "View=") + m.viewDisplayName(),
+		m.txt("步长: ", "Step: ") + styled,
+		"CPU: " + cpuLabel,
+		fmt.Sprintf("samples=%d", m.tlRangeSamples),
+	}
+	out := prefix + strings.Join(parts, sep) + ";"
+	if m.searching {
+		out += " " + m.txt("搜索: ", "Search: ") + terminalText(m.query) + "_;"
+	} else if m.lastSearch != "" {
+		out += " " + m.txt("搜索: ", "Search: ") + terminalText(m.lastSearch) + ";"
+	}
+	if m.copyNotice != "" {
+		out += " " + m.copyNotice + ";"
+	}
+	return out
+}
+
+func splitGearLabels(s string) (string, string, string) {
+	parts := strings.SplitN(s, "/", 3)
+	if len(parts) != 3 {
+		return s, "", ""
+	}
+	return parts[0], parts[1], parts[2]
+}
+
+// statusLineText renders:
+// 状态: 时间范围: <t0> ~ <t1> (<dur>s); 视图=火焰图; 步长: 粗/标/细; CPU: 全部; samples=N
+// Active gear is highlighted in blue (plain text stays 粗/标/细).
 func leftCenterRight(l, c, r string, width int) string {
 	lw := ansi.StringWidth(l)
 	cw := ansi.StringWidth(c)

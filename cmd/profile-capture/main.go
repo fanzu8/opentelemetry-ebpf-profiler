@@ -100,6 +100,7 @@ type captureReporter struct {
 	lastWrite    time.Time
 	cacheMu      sync.Mutex
 	cgroupCache  map[int]cgroupCacheEntry
+	writeErrs    []error
 }
 
 func newCaptureReporter(pidSet map[int]bool, comms []string, cgroup string, containerIDs []string, process, output, rawPath string) (*captureReporter, error) {
@@ -117,10 +118,28 @@ func newCaptureReporter(pidSet map[int]bool, comms []string, cgroup string, cont
 		tlStackIDs:   make(map[string]uint32),
 		tlFirst:      true,
 	}
+	// Fail fast on unwritable output locations BEFORE loading eBPF and waiting.
+	// Probe via a temporary file so an existing --output file is never truncated
+	// before capture actually runs.
+	if output != "" {
+		if fi, err := os.Stat(output); err == nil && fi.IsDir() {
+			r.sym.close()
+			return nil, fmt.Errorf("invalid --output %q: is a directory, expected a file path", output)
+		}
+		probe := output + ".probe.tmp"
+		f, err := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+		if err != nil {
+			r.sym.close()
+			return nil, fmt.Errorf("cannot write --output directory (checked %q): %w", filepath.Dir(output), err)
+		}
+		_ = f.Close()
+		_ = os.Remove(probe)
+	}
 	if rawPath != "" {
 		f, err := os.OpenFile(rawPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 		if err != nil {
-			return nil, err
+			r.sym.close()
+			return nil, fmt.Errorf("cannot open --jsonl %q for writing: %w", rawPath, err)
 		}
 		r.rawFile = f
 	}
@@ -144,13 +163,31 @@ func (r *captureReporter) Start(ctx context.Context) error {
 }
 
 func (r *captureReporter) Stop() {
+	_ = r.Close()
+}
+
+func (r *captureReporter) Close() error {
 	r.Flush()
 	r.sym.close()
+	var rawErr error
 	if r.rawFile != nil {
-		_ = r.rawFile.Sync()
-		_ = r.rawFile.Close()
+		rawErr = r.rawFile.Sync()
+		if err := r.rawFile.Close(); rawErr == nil {
+			rawErr = err
+		}
 		r.rawFile = nil
 	}
+
+	r.mu.Lock()
+	errList := append([]error(nil), r.writeErrs...)
+	r.mu.Unlock()
+	if rawErr != nil {
+		errList = append(errList, fmt.Errorf("jsonl write/sync: %w", rawErr))
+	}
+	if len(errList) > 0 {
+		return errList[0]
+	}
+	return nil
 }
 
 func sanitize(s string) string {
@@ -320,12 +357,30 @@ func (r *captureReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.Tra
 			Origin:      int(meta.Origin),
 		}
 		if b, err := json.Marshal(ev); err == nil {
-			_, _ = r.rawFile.Write(b)
-			_, _ = r.rawFile.Write([]byte("\n"))
+			if _, werr := r.rawFile.Write(b); werr != nil {
+				r.recordWriteErrLocked(fmt.Errorf("jsonl write: %w", werr))
+			} else if _, werr := r.rawFile.Write([]byte("\n")); werr != nil {
+				r.recordWriteErrLocked(fmt.Errorf("jsonl write: %w", werr))
+			}
+		} else {
+			r.recordWriteErrLocked(fmt.Errorf("jsonl marshal: %w", err))
 		}
 	}
 	r.mu.Unlock()
 	return nil
+}
+
+func (r *captureReporter) recordWriteErrLocked(err error) {
+	if len(r.writeErrs) < 8 {
+		r.writeErrs = append(r.writeErrs, err)
+	}
+	log.Printf("write error: %v", err)
+}
+
+func (r *captureReporter) recordWriteErr(err error) {
+	r.mu.Lock()
+	r.recordWriteErrLocked(err)
+	r.mu.Unlock()
 }
 
 func (r *captureReporter) Flush() {
@@ -356,17 +411,28 @@ func (r *captureReporter) Flush() {
 	tmp := r.output + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
-		log.Printf("open output: %v", err)
+		r.recordWriteErr(fmt.Errorf("open output tmp: %w", err))
 		return
 	}
+	var writeErr error
 	for _, e := range list {
 		if _, err := fmt.Fprintf(f, "%s %d\n", e.k, e.v); err != nil {
+			writeErr = err
 			break
 		}
 	}
-	_ = f.Close()
+	if cerr := f.Close(); writeErr == nil {
+		writeErr = cerr
+	}
+	if writeErr != nil {
+		_ = os.Remove(tmp)
+		r.recordWriteErr(fmt.Errorf("write output: %w", writeErr))
+		return
+	}
 	if err := os.Rename(tmp, r.output); err != nil {
-		log.Printf("rename output: %v", err)
+		_ = os.Remove(tmp)
+		r.recordWriteErr(fmt.Errorf("rename output: %w", err))
+		return
 	}
 	r.flushTimeline()
 	r.lastWrite = time.Now()
@@ -425,7 +491,7 @@ func (r *captureReporter) flushTimeline() {
 	}
 	r.mu.Unlock()
 	if err := profiletui.WriteTimeline(r.output+".tl", tl); err != nil {
-		log.Printf("write timeline: %v", err)
+		r.recordWriteErr(fmt.Errorf("write timeline: %w", err))
 	}
 }
 
@@ -503,43 +569,45 @@ func main() {
 
 Examples:
   ./profile-capture --pid 1234 --output pid.collapsed
+  ./profile-capture --pid 1234 --freq 299 --output pid299.collapsed
   ./profile-capture --container-id a1b2c3d4e5f6 --output container.collapsed
   ./profile-capture --cgroup 'pod6a96cb0b' --output pod.collapsed
   ./profile-capture --t-comm 'php*' --output php.collapsed --jsonl php.jsonl
   ./profile-capture --process php --output php.collapsed
   ./profile-capture --t-comm 'php*' --process php --output php.collapsed
-  ./profile-capture --tui php.collapsed
+  ./profile-capture --process php -j php.jsonl --output php.collapsed
+  ./profile-capture --tui php.collapsed -s g
   ./profile-capture --svg php.svg php.collapsed
   ./profile-capture --svg php.svg php.collapsed --color-scheme grafana
+  ./profile-capture --svg php.svg php.collapsed -s f
 
 Filters:
   --pid, -p <LIST>             PID/TID list (comma-separated)
   --t-comm, -c <GLOB>          thread name (comm) glob, repeatable (e.g. 'java' skips GC/JIT threads)
   --cgroup, -C <PATTERN>       CPU cgroup path substring/glob
   --container-id, -cid <ID>    container ID or hex prefix (>=6 chars)
-  --process <SUBSTR>           process name or exe substring (matches whole process incl. GC/JIT threads)
+  --process, -P <SUBSTR>       process name or exe substring (matches whole process incl. GC/JIT threads)
 
 Run / Output:
   --duration, -i <TIME>        duration: 30s, 3m, or bare seconds (default 1m)
-  --output, -o <FILE>          folded stacks (default profile.collapsed)
-  --jsonl <FILE>               also write per-sample JSONL events (optional)
-  --samples-per-second <N>     sampling frequency in Hz (default 99)
+  --output, -o <FILE>          folded stacks (default profile.collapsed; adds .1 before ext if exists)
+  --jsonl, -j <FILE>           also write per-sample JSONL events (optional)
+  --freq, -F <HZ>              sampling frequency in Hz (default 99, alias: --samples-per-second)
   --no-kernel-version-check    skip kernel version check
   --verbose, -v                debug logging
   --help, -h                   show this help
 
 View:
   --tui, -T <FILE.collapsed>   open a saved .collapsed file in interactive TUI viewer
-  --svg <OUT.svg> <FILE>       export an interactive SVG flamegraph (with timeline when .tl exists)
-  --color-scheme <NAME>        flamegraph colors for --tui / --svg: fire (default, classic warm)
-                               or grafana (Grafana package-based palette)
+  --svg <OUT.svg> <FILE>       export an interactive SVG flamegraph (adds .1 before .svg if exists)
+  --color-scheme, -s <NAME>    flamegraph colors for --tui / --svg: fire (default, f) or grafana (g)
 
   TUI timeline keys (active when companion <file>.tl exists alongside .collapsed):
-    1/2/3        set move step size: coarse (~T/50) / standard (~T/200) / fine (10ms)
+    1/2/3        set move step size: coarse (~T/50, default) / standard (~T/200) / fine (10ms)
     tab          switch adjusting left/right time edge
-    ,/.          move selected time edge left/right
-    </>          shift whole time window left/right
-    +/-          widen / narrow time window
+    [ / ]        move selected time edge left / right
+    { / }        shift whole time window left / right (Shift+[ / Shift+])
+    +/-          narrow / widen time window
     c            cycle CPU filter (all CPUs -> CPU0 -> CPU1 ...)
     0            reset time selection and CPU filter to full capture
 
@@ -550,13 +618,15 @@ View:
   TUI shortcuts:
     v            switch view: flamegraph -> all frames -> Top functions
     ↑/↓, j/k     move to parent/child frame or select row (Top view)
-    ←/→, h/l     move to previous/next sibling frame
-    enter        zoom into selected subtree (in Top view: jump to frames of selected function)
+    ←/→, h       move to previous/next sibling frame
+    l            switch TUI display language: 中文 <-> English (shown as en(l) / 中文(l))
+    enter        zoom/focus selected subtree (in Top view: jump to frames of selected function)
     backspace    zoom out to parent
     r            reset to root view
     /            search function name (enter to confirm, esc to cancel)
     n            jump to next search match
     s            toggle sort by Self / Total (Top view)
+    p            copy full path of selected frame to clipboard (OSC 52)
     q, esc, ctrl+c  quit
 `
 	flag.Usage = func() {
@@ -591,21 +661,27 @@ View:
 	flag.Var(&containerIDs, "container-id", "filter by container ID or hex prefix (>=6 chars)")
 	flag.Var(&containerIDs, "cid", "alias for --container-id")
 	flag.StringVar(&process, "process", "", "filter by process name/comm/executable substring")
+	flag.StringVar(&process, "P", "", "alias for --process")
 	flag.StringVar(&tuiFile, "tui", "", "open a .collapsed file in TUI viewer")
 	flag.StringVar(&tuiFile, "T", "", "alias for --tui")
 	flag.StringVar(&svgOut, "svg", "", "export interactive SVG flamegraph to file (pass .collapsed as argument)")
-	flag.StringVar(&colorScheme, "color-scheme", "fire", "flamegraph color scheme: fire (default) or grafana (used with --tui / --svg)")
+	flag.StringVar(&colorScheme, "color-scheme", "fire", "flamegraph color scheme: fire (or f) / grafana (or g)")
+	flag.StringVar(&colorScheme, "s", "fire", "alias for --color-scheme")
+	flag.StringVar(&colorScheme, "scheme", "fire", "alias for --color-scheme")
 
 	// Run
 	flag.Var(durationValue{&duration}, "duration", "capture duration")
 	flag.Var(durationValue{&duration}, "i", "alias for --duration")
-	flag.IntVar(&samplesPerSec, "samples-per-second", 99, "sampling frequency in Hz")
+	flag.IntVar(&samplesPerSec, "freq", 99, "sampling frequency in Hz")
+	flag.IntVar(&samplesPerSec, "F", 99, "alias for --freq")
+	flag.IntVar(&samplesPerSec, "samples-per-second", 99, "alias for --freq")
 	flag.BoolVar(&noKernelCheck, "no-kernel-version-check", false, "disable kernel version check")
 
 	// Output
 	flag.StringVar(&output, "output", "profile.collapsed", "folded stack output file")
 	flag.StringVar(&output, "o", "profile.collapsed", "alias for --output")
 	flag.StringVar(&raw, "jsonl", "", "also write per-sample JSONL events to file")
+	flag.StringVar(&raw, "j", "", "alias for --jsonl")
 
 	// Other
 	flag.BoolVar(&verbose, "verbose", false, "enable debug logging")
@@ -615,23 +691,34 @@ View:
 	// flag.Parse otherwise stops at the first non-flag argument).
 	flag.CommandLine.Parse(reorderFlagsFirst(os.Args[1:]))
 
+	if svgOut != "" || tuiFile != "" {
+		if _, err := profiletui.ParseColorSchemeStrict(colorScheme); err != nil {
+			log.Fatalf("invalid --color-scheme / -s: %v", err)
+		}
+	}
+
 	if svgOut != "" {
 		inFile := flag.Arg(0)
 		if inFile == "" {
 			log.Fatalf("--svg requires the input .collapsed file as an argument, e.g. --svg out.svg foo.collapsed")
 		}
-		cs := profiletui.ParseColorScheme(colorScheme)
-		if err := profiletui.ExportSVGWithScheme(inFile, svgOut, cs); err != nil {
+		finalSVG, err := nextAvailablePath(svgOut)
+		if err != nil {
+			log.Fatalf("resolve SVG output path: %v", err)
+		}
+		cs, _ := profiletui.ParseColorSchemeStrict(colorScheme)
+		if err := profiletui.ExportSVGWithScheme(inFile, finalSVG, cs); err != nil {
 			log.Fatalf("export SVG failed: %v", err)
 		}
-		fmt.Printf("wrote %s\n", svgOut)
+		fmt.Printf("wrote %s\n", finalSVG)
 		return
 	}
 
 	if tuiFile != "" {
+		cs, _ := profiletui.ParseColorSchemeStrict(colorScheme)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		model, err := profiletui.BuildModelFromCollapsedWithScheme(ctx, tuiFile, profiletui.ParseColorScheme(colorScheme))
+		model, err := profiletui.BuildModelFromCollapsedWithScheme(ctx, tuiFile, cs)
 		if err != nil {
 			log.Fatalf("open TUI for %s: %v", tuiFile, err)
 		}
@@ -658,6 +745,33 @@ View:
 	if err != nil {
 		log.Fatalf("invalid --container-id: %v", err)
 	}
+	if duration <= 0 {
+		log.Fatalf("invalid --duration: must be > 0 (e.g. 30s, 3m, or bare seconds like 30); got %s", duration)
+	}
+	if output == "" {
+		log.Fatalf("invalid --output: empty path")
+	}
+	if raw != "" {
+		absOut, err1 := filepath.Abs(output)
+		absRaw, err2 := filepath.Abs(raw)
+		if err1 == nil && err2 == nil && absOut == absRaw {
+			log.Fatalf("invalid arguments: --output and --jsonl must not point to the same file (%s)", absOut)
+		}
+	}
+	// Preserve existing files: insert .1, .2 before the extension so file types stay intact.
+	// Reserve both output and jsonl names up front so they don't collide with each other.
+	reserved := map[string]bool{}
+	output, err = reserveUniquePath(output, reserved)
+	if err != nil {
+		log.Fatalf("resolve --output path: %v", err)
+	}
+	if raw != "" {
+		raw, err = reserveUniquePath(raw, reserved)
+		if err != nil {
+			log.Fatalf("resolve --jsonl path: %v", err)
+		}
+	}
+	log.Printf("output file: %s (companion timeline: %s.tl)", output, output)
 
 	if verbose {
 		intlog.SetLevel(slog.LevelDebug)
@@ -763,9 +877,58 @@ View:
 	}
 	<-runCtx.Done()
 	ctlr.Shutdown()
-	rep.Stop()
+	stopErr := rep.Close()
 	lost, readErr := ctlr.TraceEventStats()
 	log.Printf("capture finished: samples=%d lost_samples=%d read_errors=%d output=%s", rep.Total(), lost, readErr, output)
+	if stopErr != nil {
+		log.Fatalf("failed to write capture output: %v", stopErr)
+	}
+}
+
+// nextAvailablePath returns path if it does not exist, otherwise inserts .1, .2
+// before the file extension (foo.svg -> foo.1.svg) so file associations like
+// browser SVG rendering keep working.
+func nextAvailablePath(path string) (string, error) {
+	return reserveUniquePath(path, map[string]bool{})
+}
+
+func numberedPath(path string, n int) string {
+	ext := filepath.Ext(path)
+	if ext == "" || ext == filepath.Base(path) {
+		return fmt.Sprintf("%s.%d", path, n)
+	}
+	return fmt.Sprintf("%s.%d%s", strings.TrimSuffix(path, ext), n, ext)
+}
+
+func reserveUniquePath(path string, reserved map[string]bool) (string, error) {
+	isDirPath := false
+	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+		isDirPath = true
+	}
+	if !isDirPath {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			abs, aerr := filepath.Abs(path)
+			if aerr != nil {
+				abs = path
+			}
+			if !reserved[abs] {
+				reserved[abs] = true
+				return path, nil
+			}
+		}
+	}
+	for n := 1; ; n++ {
+		cand := numberedPath(path, n)
+		_, err := os.Stat(cand)
+		abs, aerr := filepath.Abs(cand)
+		if aerr != nil {
+			abs = cand
+		}
+		if os.IsNotExist(err) && !reserved[abs] {
+			reserved[abs] = true
+			return cand, nil
+		}
+	}
 }
 
 // reorderFlagsFirst moves flags (and their values) ahead of positional arguments

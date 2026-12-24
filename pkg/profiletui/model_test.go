@@ -32,7 +32,9 @@ func TestParseCollapsedAndModel(t *testing.T) {
 	// Render graph view
 	m.width, m.height = 120, 30
 	view := m.View()
-	require.Contains(t, ansi.Strip(view), "profile-capture flamegraph")
+	require.Contains(t, ansi.Strip(view), "当前选中:")
+	require.Contains(t, ansi.Strip(view), "文件: sample.collapsed")
+	require.Contains(t, ansi.Strip(view), "sample.collapsed")
 	require.LessOrEqual(t, len(strings.Split(strings.TrimSuffix(view, "\n"), "\n")), m.height)
 
 	// Cycle to list view and Top Table
@@ -43,7 +45,7 @@ func TestParseCollapsedAndModel(t *testing.T) {
 	press(m, tea.KeyRunes, "v")
 	require.Equal(t, viewTopTable, m.view)
 	ttView := ansi.Strip(m.View())
-	require.Contains(t, ttView, "Top Table")
+	require.Contains(t, ttView, "视图=Top")
 	require.Contains(t, ttView, "fib")
 
 	// Top table enter -> search exact function
@@ -135,5 +137,5 @@ func TestFooterShortcutsVisible(t *testing.T) {
 	view := m.View()
 	lines := strings.Split(strings.TrimSuffix(view, "\n"), "\n")
 	require.LessOrEqual(t, len(lines), 30)
-	require.Contains(t, strings.Join(lines, "\n"), "keys: v view")
+	require.Contains(t, strings.Join(lines, "\n"), "系统: 视图(v);")
 }

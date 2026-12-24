@@ -131,29 +131,19 @@ func (top *topTableModel) sortRows() {
 }
 
 func (m *Model) topTableHeight() int {
-	extra := 0
-	if m.TLActive() {
-		extra = tlBarLines
-	}
-	return max(m.height-headerLines-extra, 0)
+	return m.viewportHeight()
 }
 
 func (m *Model) renderTopTable() string {
-	heading := "profile-capture top functions" + m.summary + "\nkeys: v view  s sort(Self/Total)  ↑/↓ row  enter frames  r root  q quit\n"
 	top := m.topTable
-	order := "Self"
-	if top.sortByTotal {
-		order = "Total"
+	// Table block occupies exactly viewportHeight() lines (1 column header + data rows).
+	blockLines := m.topTableHeight()
+	page := max(blockLines-1, 0)
+	start := 0
+	if page > 0 {
+		start = max(0, top.cursor-page+1)
+		start = min(start, max(len(top.rows)-page, 0))
 	}
-	status := "view: Top Table | sort: " + order
-	if top.unit != "" {
-		status += " | unit: " + terminalText(top.unit)
-	}
-	var out strings.Builder
-	out.WriteString(heading + status + "\n")
-
-	page := m.topTableHeight()
-	start := max(0, top.cursor-page+1)
 	rows := top.rows[start:min(len(top.rows), start+page)]
 	var maxSelf, maxTotal int64
 	for _, row := range rows {
@@ -167,18 +157,31 @@ func (m *Model) renderTopTable() string {
 	totalWidth := min(max(len("Total"), len(strconv.FormatInt(maxTotal, 10))), width-selfWidth)
 	selfWidth = min(fullSelfWidth, width-totalWidth)
 	nameWidth := width - selfWidth - totalWidth
-	writeRow := func(marker, name, self, total string) {
-		fmt.Fprintf(&out, "%s%s %*s %*s\n", marker, padLabel(name, nameWidth),
+	writeRow := func(marker, name, self, total string) string {
+		return fmt.Sprintf("%s%s %*s %*s", marker, padLabel(name, nameWidth),
 			selfWidth, ansi.Truncate(self, selfWidth, "…"),
 			totalWidth, ansi.Truncate(total, totalWidth, "…"))
 	}
-	writeRow("  ", "Function", "Self", "Total")
+	var out strings.Builder
+	written := 0
+	if blockLines > 0 {
+		out.WriteString(writeRow("  ", "Function", "Self", "Total") + "\n")
+		written++
+	}
 	for i, row := range rows {
+		if written >= blockLines {
+			break
+		}
 		marker := "  "
 		if start+i == top.cursor {
 			marker = "> "
 		}
-		writeRow(marker, row.name, strconv.FormatInt(row.weights.self, 10), strconv.FormatInt(row.weights.total, 10))
+		out.WriteString(writeRow(marker, row.name, strconv.FormatInt(row.weights.self, 10), strconv.FormatInt(row.weights.total, 10)) + "\n")
+		written++
+	}
+	for written < blockLines {
+		out.WriteString("\n")
+		written++
 	}
 	return out.String()
 }

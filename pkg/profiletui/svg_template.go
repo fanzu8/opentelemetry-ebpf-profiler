@@ -1,6 +1,6 @@
 package tui
 
-const svgTemplate = `<svg xmlns="http://www.w3.org/2000/svg" width="__SVG_WIDTH__" height="__SVG_HEIGHT__" viewBox="0 0 __SVG_WIDTH__ __SVG_VIEW_H__" onload="pcInit()" id="pc-svg">
+const svgTemplate = `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="__SVG_HEIGHT__" viewBox="0 0 __SVG_WIDTH__ __SVG_VIEW_H__" preserveAspectRatio="xMinYMin meet" style="display:block;width:100%;height:auto;" onload="pcInit()" id="pc-svg">
 <defs>
   <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
     <stop offset="0%" stop-color="#ffffff"/>
@@ -8,6 +8,8 @@ const svgTemplate = `<svg xmlns="http://www.w3.org/2000/svg" width="__SVG_WIDTH_
   </linearGradient>
 </defs>
 <style>
+  html, body { margin: 0; padding: 0; background: #f2f5f9; overflow-x: hidden; }
+  svg { max-width: 100%; }
   text { font-family: Verdana, Arial, sans-serif; font-size: 12px; }
   #pc-title { font-size: 17px; font-weight: bold; fill: #222; }
   #pc-sub { font-size: 11px; fill: #555; }
@@ -22,6 +24,7 @@ const svgTemplate = `<svg xmlns="http://www.w3.org/2000/svg" width="__SVG_WIDTH_
   .ext-btn rect { fill: #f0f0f0; stroke: #bebebe; stroke-width: 0.5; cursor: pointer; }
   .ext-btn text { font-size: 10px; fill: #464646; text-anchor: middle; pointer-events: none; }
   .ext-btn:hover rect { fill: #e1e1e1; }
+  #cpu-cells-group g.pc-cpu-cell:hover rect { stroke: #111 !important; stroke-width: 1.2px; }
 </style>
 <script type="text/ecmascript"><![CDATA[
 "use strict";
@@ -35,7 +38,7 @@ var PC = {
   parent: null, nodes: [], labels: [], titles: [], rects: [],
   cellF: null, cellC: null, cellB: null, cellN: null, nCells: 0,
   selLo: 0, selHi: 0, cpuOn: null, cpuMap: null,
-  zoomNode: 0, query: "",
+  zoomNode: 0, selected: 0, query: "",
   dragging: null, cpuDrag: null, colorOf: null
 };
 
@@ -94,6 +97,12 @@ function pcInit() {
   var gs = document.querySelectorAll("#pc-frames g.fnode");
   for (i = 0; i < gs.length; i++) PC.nodes.push(gs[i]);
   PC.nodes.sort(function (a, b) { return parseInt(a.getAttribute("data-i"), 10) - parseInt(b.getAttribute("data-i"), 10); });
+  PC.kidsOf = [];
+  for (i = 0; i < M.nf; i++) PC.kidsOf[i] = [];
+  for (i = 0; i < M.nf; i++) {
+    var pidx = PC.parent[i];
+    if (pidx >= 0) PC.kidsOf[pidx].push(i);
+  }
   PC.colorOf = []; PC.lightenOf = [];
   for (i = 0; i < PC.nodes.length; i++) {
     var idx = parseInt(PC.nodes[i].getAttribute("data-i"), 10);
@@ -112,18 +121,25 @@ function pcInit() {
     while (el && (!el.classList || !el.classList.contains("fnode"))) el = el.parentNode;
     if (!el) return;
     var idx = parseInt(el.getAttribute("data-i"), 10);
+    PC.selected = idx;
     PC.zoomNode = (PC.zoomNode === idx) ? 0 : idx;
+    var keepYTopScroll = pcRootCurrentlyOffscreenBelow();
     pcRender();
-  });
-
-  document.getElementById("pc-frames").addEventListener("mouseover", function (evt) {
-    var el = evt.target;
-    while (el && (!el.classList || !el.classList.contains("fnode"))) el = el.parentNode;
-    if (el) {
-      PC.lastHover = parseInt(el.getAttribute("data-i"), 10);
-      pcDetails();
+    if (keepYTopScroll && typeof window.scrollTo === "function") {
+      // Wrapped info pushed the flamegraph out of view: bring the top of selected/path back into view.
+      var sc = pcScreenToSvgScale();
+      var topScreenY = byIdY("pc-selected-group");
+      if (topScreenY !== null) {
+        var absDocY = window.pageYOffset !== undefined ? window.pageYOffset : 0;
+        var targetDocY = absDocY + topScreenY - 8 * sc;
+        window.scrollTo(0, Math.max(0, targetDocY));
+        pinCpuPanel();
+      }
     }
   });
+
+  // Hover shows a lightweight preview in the selected/path lines without changing
+  // the clicked selection; moving away restores the selected node.
 
   // Time axis interactions
   var hit = document.getElementById("tl-hit");
@@ -189,54 +205,100 @@ function pcInit() {
     if (PC.cpuDrag) { PC.cpuDrag = null; pcRender(); }
   });
 
-  // CPU grid: click to toggle, mousedown+drag to sweep, dblclick to isolate, right-click to solo.
-  var gridEl = document.getElementById("ext-cpu-grid");
+  // Timeline + CPU grid pinned together to the bottom of the browser viewport.
+  // Their position never depends on flamegraph height/zoom or page scroll.
+  var gridEl = document.getElementById("cpu-fixed-panel");
+  var tlEl = document.getElementById("pc-timebar");
+  PC.cpuHoverDrag = null;
+  function pinCpuPanel() {
+    if (!gridEl) return;
+    var svg = document.getElementById("pc-svg");
+    if (!svg || !svg.getBoundingClientRect) return;
+    var M = PC.meta;
+    var r = svg.getBoundingClientRect();
+    var s = r.width ? (r.width / (M.svgW || 1600)) : ((PC.curViewH || M.svgH) / (r.height || M.svgH));
+    if (!s || s <= 0) s = 1;
+    var ph = M.panelH || 52;
+    var tlH = M.tlGroupH || 62;
+    var gap = 6;
+    var dockH = tlH + gap + ph;
+
+    // Ensure the SVG canvas is tall enough for (a) the dock when scrolled to the very bottom
+    // so no flame rows are permanently hidden behind it, and (b) the viewport height at scroll=0.
+    var flameBottom = PC.flameBottomY || M.yTop;
+    var topClearance = M.yTop + 40;
+    var vbH = Math.ceil(Math.max(flameBottom + dockH + 24, topClearance + dockH + 40, (window.innerHeight / s) + 8));
+    if (PC.curViewH !== vbH) {
+      PC.curViewH = vbH;
+      svg.setAttribute("viewBox", "0 0 " + (M.svgW || 1600) + " " + vbH);
+      svg.setAttribute("height", String(vbH));
+      var bgR = document.getElementById("pc-bg");
+      if (bgR) bgR.setAttribute("height", String(vbH));
+      r = svg.getBoundingClientRect();
+      s = r.width ? (r.width / (M.svgW || 1600)) : s;
+      if (!s || s <= 0) s = 1;
+    }
+
+    var viewBottomY = (window.innerHeight - r.top) / s;
+    var cy = viewBottomY - ph - 8;
+    var maxCy = vbH - ph - 8;
+    if (cy > maxCy) cy = maxCy;
+    if (cy < tlH + gap + 4) cy = tlH + gap + 4;
+    var ty = cy - gap - tlH;
+    gridEl.setAttribute("transform", "translate(0," + cy.toFixed(1) + ")");
+    if (tlEl) tlEl.setAttribute("transform", "translate(0," + ty.toFixed(1) + ")");
+  }
+  window.addEventListener("scroll", pinCpuPanel);
+  window.addEventListener("resize", pinCpuPanel);
+  PC.pinCpuPanel = pinCpuPanel;
+
   if (gridEl) {
     gridEl.addEventListener("mousedown", function (evt) {
-      var g = evt.target;
-      while (g && (!g.classList || !g.classList.contains("ext-cpu"))) g = g.parentNode;
-      if (!g) return;
+      if (evt.target.closest && (evt.target.closest(".ext-btn"))) return;
+      var cell = pcFindCpuCell(evt.target);
+      if (!cell) return;
       evt.preventDefault();
-      if (evt.button === 2) return;
-      var cpu = parseInt(g.getAttribute("data-cpu"), 10);
+      var cpu = parseInt(cell.getAttribute("data-cpu"), 10);
       var ci = PC.cpuMap[cpu];
       if (ci === undefined) return;
-      PC.cpuDrag = { on: !(PC.cpuOn[ci]) };
-      pcSetCpu(ci, PC.cpuDrag.on);
+      if (evt.ctrlKey || evt.metaKey) {
+        pcIsolateCpu(ci);
+        PC.cpuHoverDrag = null;
+        return;
+      }
+      var nextOn = !(PC.cpuOn[ci] === 1);
+      PC.cpuHoverDrag = { on: nextOn };
+      pcSetCpu(ci, nextOn);
       pcRender();
+      pinCpuPanel();
     });
     gridEl.addEventListener("mouseover", function (evt) {
-      if (!PC.cpuDrag) return;
-      var g = evt.target;
-      while (g && (!g.classList || !g.classList.contains("ext-cpu"))) g = g.parentNode;
-      if (!g) return;
-      var cpu = parseInt(g.getAttribute("data-cpu"), 10);
+      if (!PC.cpuHoverDrag) return;
+      var cell = pcFindCpuCell(evt.target);
+      if (!cell) return;
+      var cpu = parseInt(cell.getAttribute("data-cpu"), 10);
       var ci = PC.cpuMap[cpu];
-      if (ci !== undefined) { pcSetCpu(ci, PC.cpuDrag.on); pcRender(); }
+      if (ci === undefined) return;
+      pcSetCpu(ci, PC.cpuHoverDrag.on);
+      pcRender();
+      pinCpuPanel();
     });
     gridEl.addEventListener("dblclick", function (evt) {
-      var g = evt.target;
-      while (g && (!g.classList || !g.classList.contains("ext-cpu"))) g = g.parentNode;
-      if (!g) return;
+      var cell = pcFindCpuCell(evt.target);
+      if (!cell) return;
       evt.preventDefault();
-      var cpu = parseInt(g.getAttribute("data-cpu"), 10);
+      PC.cpuHoverDrag = null;
+      var cpu = parseInt(cell.getAttribute("data-cpu"), 10);
       var ci = PC.cpuMap[cpu];
       if (ci !== undefined) pcIsolateCpu(ci);
-    });
-    gridEl.addEventListener("contextmenu", function (evt) {
-      evt.preventDefault();
-      var g = evt.target;
-      while (g && (!g.classList || !g.classList.contains("ext-cpu"))) g = g.parentNode;
-      if (!g) return;
-      var cpu = parseInt(g.getAttribute("data-cpu"), 10);
-      var ci = PC.cpuMap[cpu];
-      if (ci !== undefined) pcIsolateCpu(ci);
+      pinCpuPanel();
     });
   }
+  window.addEventListener("mouseup", function () { PC.cpuHoverDrag = null; });
 
   function bindBtn(id, fn) {
     var el = document.getElementById(id);
-    if (el) el.addEventListener("click", fn);
+    if (el) el.addEventListener("click", function (evt) { evt.stopPropagation(); fn(); pinCpuPanel(); });
   }
   bindBtn("ext-cpu-all", function () {
     for (var j = 0; j < PC.cpuOn.length; j++) pcSetCpu(j, 1);
@@ -261,12 +323,49 @@ function pcInit() {
   var resetBtn = document.getElementById("pc-btn-reset");
   if (resetBtn) {
     resetBtn.addEventListener("click", function () {
-      PC.selLo = 0; PC.selHi = PC.meta.nb - 1; PC.zoomNode = 0;
+      PC.selLo = 0; PC.selHi = PC.meta.nb - 1; PC.zoomNode = 0; PC.selected = 0;
       for (var j = 0; j < PC.cpuOn.length; j++) pcSetCpu(j, 1);
       pcRender();
     });
   }
   pcRender();
+  if (PC.pinCpuPanel) PC.pinCpuPanel();
+}
+
+function pcScreenToSvgScale() {
+  var svg = document.getElementById("pc-svg");
+  if (!svg || !svg.getBoundingClientRect) return 1;
+  var r = svg.getBoundingClientRect();
+  return r.width ? (r.width / (PC.meta.svgW || 1600)) : 1;
+}
+
+function pcRootCurrentlyOffscreenBelow() {
+  var svg = document.getElementById("pc-svg");
+  if (!svg || !svg.getBoundingClientRect || !window.innerHeight) return false;
+  var r = svg.getBoundingClientRect();
+  var sc = pcScreenToSvgScale();
+  var rootScreenY = r.top + (PC.meta.yTop || 92) * sc;
+  // Only consider auto-scrolling if wrapped info is very tall (would push root far below fold).
+  var nLines = (92 + ((PC.meta.yTop || 92) - 92)) ;
+  return rootScreenY > window.innerHeight - 60 && (PC.meta.yTop || 92) > 320;
+}
+
+function byIdY(groupId) {
+  var g = document.getElementById(groupId);
+  if (!g || !g.getBoundingClientRect) return null;
+  return g.getBoundingClientRect().top;
+}
+
+function pcFindCpuCell(el) {
+  while (el) {
+    if (el.getAttribute) {
+      var v = el.getAttribute("data-cpu");
+      if (v !== null && v !== undefined && v !== "") return el;
+    }
+    if (el.id === "cpu-fixed-panel") return null;
+    el = el.parentNode;
+  }
+  return null;
 }
 
 function pcSetCpu(ci, on) {
@@ -315,17 +414,38 @@ function pcFmtClock(ms, withMs) {
 }
 
 function pcRecompute() {
-  var M = PC.meta, i, b, cntArr = new Float64Array(M.nf);
+  var M = PC.meta, i, b;
+  var leafCnt = new Float64Array(M.nf);
   for (i = 0; i < PC.nCells; i++) {
     b = PC.cellB[i];
     if (!M.noTime && (b < PC.selLo || b > PC.selHi)) continue;
     if (!PC.cpuOn[PC.cellC[i]]) continue;
-    cntArr[PC.cellF[i]] += PC.cellN[i];
+    leafCnt[PC.cellF[i]] += PC.cellN[i];
   }
+  // Roll up bottom-up (parent index < child index in preorder).
+  var cntArr = new Float64Array(M.nf);
+  for (i = 0; i < M.nf; i++) cntArr[i] = leafCnt[i];
   for (i = M.nf - 1; i > 0; i--) {
     var p = PC.parent[i];
     if (p >= 0) cntArr[p] += cntArr[i];
   }
+  // Self weight = direct sample mass credited to this exact frame (leafCnt),
+  // except cells carry exact leaf frame IDs where self sits at node itself in our representation.
+  // Compute self = leafCnt[i] clamped to [0, cntArr[i] - childrenSum].
+  var childSum = new Float64Array(M.nf);
+  for (i = 1; i < M.nf; i++) {
+    var pp = PC.parent[i];
+    if (pp >= 0) childSum[pp] += cntArr[i];
+  }
+  var selfArr = new Float64Array(M.nf);
+  for (i = 0; i < M.nf; i++) {
+    var s = leafCnt[i];
+    var maxSelf = cntArr[i] - childSum[i];
+    if (s > maxSelf) s = maxSelf;
+    if (s < 0) s = 0;
+    selfArr[i] = s;
+  }
+  PC.lastSelf = selfArr;
   return cntArr;
 }
 
@@ -333,6 +453,18 @@ function pcRender() {
   if (!PC.initialized) return;
   var M = PC.meta, i;
   var cnt = pcRecompute();
+
+  // Focus & total samples (needed for selected/path percentage and layout).
+  var focus = PC.zoomNode;
+  if (focus < 0 || focus >= M.nf || cnt[focus] <= 0) focus = 0;
+  var grand = cnt[focus] > 0 ? cnt[focus] : 1;
+  PC.lastCnt = cnt; PC.lastGrand = grand;
+
+  // Render selected + path lines with wrapping (never truncated), compute dynamic yTop.
+  var infoLines = pcRenderInfoLines();
+  var nodeYTop = M.baseYTop || 92;
+  nodeYTop = 92 + infoLines * 15;
+  M.yTop = nodeYTop;
 
   // Per-bucket histogram respecting CPU filter
   var perB = new Float64Array(M.nb), maxB = 1;
@@ -347,6 +479,7 @@ function pcRender() {
     if (perB[i] > 0 && h < 1) h = 1;
     hbars[i].setAttribute("y", (M.histY + M.histH - h).toFixed(2));
     hbars[i].setAttribute("height", h.toFixed(2));
+    hbars[i].setAttribute("width", Math.max(0.5, M.innerW / M.nb).toFixed(2));
   }
 
   // Selection shading: dim outside, blue handles at edges (no dashed border -> no short white dashes)
@@ -373,84 +506,134 @@ function pcRender() {
     perCpu[ci] += PC.cellN[i];
     if (perCpu[ci] > peakCpu) peakCpu = perCpu[ci];
   }
-  var cpuGs = document.querySelectorAll("#ext-cpu-grid g.ext-cpu");
-  for (i = 0; i < cpuGs.length; i++) {
-    var cpuId = parseInt(cpuGs[i].getAttribute("data-cpu"), 10);
+  var cpuCells = document.querySelectorAll("#cpu-cells-group g.pc-cpu-cell");
+  for (i = 0; i < cpuCells.length; i++) {
+    var cell = cpuCells[i];
+    var cpuId = parseInt(cell.getAttribute("data-cpu"), 10);
     var idxC = PC.cpuMap[cpuId];
+    var on = idxC !== undefined && PC.cpuOn[idxC] === 1;
     var v = idxC !== undefined ? perCpu[idxC] : 0;
     var f = peakCpu > 0 ? Math.sqrt(v / peakCpu) : 0;
-    var rr = Math.round(255 - 30 * f), gg = Math.round(245 - 160 * f), bb = Math.round(235 - 220 * f);
-    var rect = cpuGs[i].querySelector("rect");
-    if (rect) rect.setAttribute("fill", "rgb(" + rr + "," + gg + "," + bb + ")");
-    if (PC.cpuOn[idxC]) cpuGs[i].classList.remove("off"); else cpuGs[i].classList.add("off");
+    var rr, gg, bb;
+    if (on) {
+      rr = Math.round(252 - 38 * f); gg = Math.round(228 - 118 * f); bb = Math.round(192 - 150 * f);
+    } else {
+      rr = 229; gg = 232; bb = 232;
+    }
+    var cr = cell.querySelector("rect");
+    var ct = cell.querySelector("text");
+    if (cr) { cr.setAttribute("fill", "rgb(" + rr + "," + gg + "," + bb + ")"); cr.setAttribute("opacity", on ? "1" : "0.45"); cr.setAttribute("stroke", on ? "#d35400" : "#999"); }
+    if (ct) { ct.setAttribute("fill", on && f > 0.4 ? "#ffffff" : (on ? "#1a252f" : "#888888")); }
   }
-
-  // Flamegraph layout
-  var focus = PC.zoomNode;
-  if (focus >= M.nf || cnt[focus] <= 0) focus = 0;
-  var grand = cnt[focus] > 0 ? cnt[focus] : 1;
-
-  var inFocus = new Uint8Array(M.nf);
-  inFocus[focus] = 1;
-  for (i = focus + 1; i < M.nf; i++) {
-    var pp = PC.parent[i];
-    if (pp >= 0 && inFocus[pp]) inFocus[i] = 1;
-  }
-
-  var xRel = new Float64Array(M.nf), cursor = new Float64Array(M.nf);
-  xRel[focus] = 0;
-  cursor[focus] = pcSelfOf(cnt, focus);
-  for (i = focus + 1; i < M.nf; i++) {
-    if (!inFocus[i]) continue;
-    var p = PC.parent[i];
-    xRel[i] = cursor[p];
-    cursor[p] += cnt[i];
-  }
-
+  // Flamegraph layout matching TUI renderFlamegraph() exactly:
+  // - focus occupies [0, innerW] at depth 0 (y = yTop)
+  // - inside each node, Self occupies the leftmost slice, then each child left-to-right in order
+  // - every child's width is proportional to cnt / focusTotal
   var scale = M.innerW / grand;
+  var minPx = M.minW || 0.5;
+  var selfW = PC.lastSelf;
+  var kidsArr = PC.kidsOf;
+
+  // Pre-allocate coordinates for all nodes
+  var X0 = new Float64Array(M.nf), W0 = new Float64Array(M.nf), D0 = new Int32Array(M.nf);
+  var vis = new Uint8Array(M.nf);
+
+  var frameH = M.frameH;
+  function layoutNode(n, left, width, depth) {
+    W0[n] = width;
+    X0[n] = left;
+    D0[n] = depth;
+    if (cnt[n] <= 0) return;
+    var self = selfW[n];
+    var cursor = left + self * scale;
+    var children = kidsArr[n];
+    for (var c = 0; c < children.length; c++) {
+      var ch = children[c];
+      var cw = cnt[ch] * scale;
+      if (cursor + cw > left + width) cw = Math.max(0, left + width - cursor);
+      if (cw > 0) {
+        layoutNode(ch, cursor, cw, depth + 1);
+      }
+      cursor += cw;
+    }
+  }
+  layoutNode(focus, 0, grand * scale, 0);
+
+  // Search visibility (dim non-matches like Grafana)
   var q = PC.query.toLowerCase();
   var matched = 0;
+  // For search: keep ancestors of matches visible, hide irrelevant branches.
+  var keep = new Uint8Array(M.nf);
+  if (q.length > 0) {
+    for (i = 0; i < M.nf; i++) {
+      if (cnt[i] > 0 && PC.names[i].toLowerCase().indexOf(q) >= 0) {
+        matched++;
+        var p = i;
+        while (p >= 0) { keep[p] = 1; if (p === focus) break; p = PC.parent[p]; }
+      }
+    }
+  }
+
+  var maxVisDepth = 0;
   for (i = 0; i < PC.nodes.length; i++) {
     var idx = parseInt(PC.nodes[i].getAttribute("data-i"), 10);
-    var c = cnt[idx];
     var g = PC.nodes[i];
-    if (c <= 0 || !inFocus[idx] || c * scale < M.minW) {
+    var c = cnt[idx];
+    if (idx !== focus && (c <= 0 || W0[idx] < minPx)) {
       g.classList.add("hide");
       continue;
     }
-    var showG = true;
-    if (q.length > 0) {
-      if (PC.names[idx].toLowerCase().indexOf(q) >= 0) {
-        matched++;
-      } else if (!pcHasMatchDesc(idx, q, cnt, M)) {
-        showG = false;
-      }
-    }
-    if (!showG) { g.classList.add("hide"); continue; }
+    if (idx === focus && c <= 0) { g.classList.add("hide"); continue; }
+    if (q.length > 0 && !keep[idx]) { g.classList.add("hide"); continue; }
 
     g.classList.remove("hide");
-    var x = M.marginX + xRel[idx] * scale;
-    var w = c * scale;
+    if (D0[idx] > maxVisDepth) maxVisDepth = D0[idx];
+    var x = M.marginX + X0[idx];
+    var y = nodeYTop + D0[idx] * frameH;
+    var bw = Math.max(0.3, Math.min(W0[idx], M.marginX + M.innerW - x));
     var rect = PC.rects[idx], txt = PC.labels[idx];
     rect.setAttribute("x", x.toFixed(2));
-    rect.setAttribute("width", w.toFixed(2));
-    if (PC.lightenOf) {
-      if (q.length > 0 && PC.names[idx].toLowerCase().indexOf(q) < 0) {
-        rect.setAttribute("fill", "#d5dbdb");
-      } else if (pcIsAncestorOfFocus(idx, focus)) {
-        rect.setAttribute("fill", PC.lightenOf[idx]);
-      } else {
-        rect.setAttribute("fill", PC.colorOf[idx] || "#e67e22");
-      }
+    rect.setAttribute("y", y.toFixed(2));
+    rect.setAttribute("width", bw.toFixed(2));
+    rect.setAttribute("height", (frameH - 1).toFixed(1));
+    if (idx === PC.selected) {
+      rect.setAttribute("stroke", "#111111");
+      rect.setAttribute("stroke-width", "1.4");
+    } else {
+      rect.setAttribute("stroke", "#ffffff");
+      rect.setAttribute("stroke-width", "0.4");
     }
+    // Keep text glued inside its frame rect on every render (zoom/filter/window changes).
+    txt.setAttribute("x", (x + 3).toFixed(2));
+    txt.setAttribute("y", (y + 13).toFixed(2));
+
+    // Colors matching Grafana/TUI rules:
+    // - ancestors of zoomed focus are lightened
+    // - non-matches during search are grey
+    var baseColor = PC.colorOf[idx] || "#e67e22";
+    if (q.length > 0 && PC.names[idx].toLowerCase().indexOf(q) < 0) {
+      rect.setAttribute("fill", "#d5dbdb");
+    } else if (idx !== focus && pcIsAncestorOfFocus(idx, focus)) {
+      rect.setAttribute("fill", PC.lightenOf[idx] || baseColor);
+    } else {
+      rect.setAttribute("fill", baseColor);
+    }
+
     var label = PC.names[idx];
-    var maxChars = Math.floor(w / 7.2);
-    if (maxChars < 2) txt.textContent = "";
-    else if (label.length <= maxChars) txt.textContent = label;
-    else txt.textContent = label.slice(0, maxChars - 2) + "..";
+    var wChars = Math.floor((bw - 6) / 7.4);
+    if (wChars < 2) txt.textContent = "";
+    else if (label.length <= wChars) txt.textContent = label;
+    else txt.textContent = label.slice(0, Math.max(1, wChars - 3)) + "...";
     var pct = (100 * c / grand).toFixed(2);
     PC.titles[idx].textContent = label + " (" + Math.round(c) + " samples, " + pct + "%)";
   }
+
+  // Record flamegraph bottom; timeline + CPU panel stay pinned to the viewport bottom
+  // via pinCpuPanel() and never move when the flamegraph changes height.
+  PC.flameBottomY = nodeYTop + (maxVisDepth + 1) * frameH;
+  // If viewport is currently at/near scroll top, scroll down enough that the flamegraph
+  // root isn't hidden beneath a wrapped selected/path block? No: don't hijack user scroll.
+  if (PC.pinCpuPanel) PC.pinCpuPanel();
 
   // Status text
   var st = "";
@@ -465,8 +648,6 @@ function pcRender() {
   for (i = 0; i < PC.cpuOn.length; i++) ncpuOn += PC.cpuOn[i];
   st += "   |   CPUs: " + ncpuOn + "/" + M.ncpu + " on   |   samples: " + Math.round(grand);
   document.getElementById("pc-status").textContent = st;
-  PC.lastCnt = cnt; PC.lastGrand = grand;
-  pcDetails();
 }
 
 function pcIsAncestorOfFocus(idx, focus) {
@@ -484,38 +665,106 @@ function pcLightenHex(hex, amt) {
   return "#" + h2(r) + h2(g) + h2(b);
 }
 
-function pcSelfOf(cnt, i) {
-  var sumKids = 0;
-  for (var j = i + 1; j < cnt.length; j++) {
-    if (PC.parent[j] === i) sumKids += cnt[j];
-  }
-  var self = cnt[i] - sumKids;
-  return self > 0 ? self : 0;
+function pcCharWidth(ch) {
+  return ch.codePointAt(0) > 127 ? 2 : 1;
 }
 
-function pcHasMatchDesc(idx, q, cnt, M) {
-  for (var j = idx + 1; j < M.nf; j++) {
-    var p = PC.parent[j], inside = false;
-    while (p >= 0) { if (p === idx) { inside = true; break; } p = PC.parent[p]; }
-    if (!inside) break;
-    if (cnt[j] > 0 && PC.names[j].toLowerCase().indexOf(q) >= 0) return true;
-  }
-  return false;
+function pcDispWidth(s) {
+  var w = 0;
+  for (var k = 0; k < s.length; k++) w += pcCharWidth(s[k]);
+  return w;
 }
 
-function pcDetails() {
-  var el = document.getElementById("pc-details");
-  if (!el) return;
-  if (PC.lastHover === undefined || PC.lastCnt === undefined || PC.lastCnt[PC.lastHover] === undefined) {
-    el.textContent = "Click frame to zoom/unzoom. Drag on time bar to select window (drag edges to resize, double-click to reset).";
-    return;
+// Slice fullText into lines that concatenate EXACTLY back to fullText (no lost or added chars).
+// Breaks after " > " or space when possible so frame boundaries stay readable; hard-breaks only
+// if a single segment exceeds maxW display cells.
+function pcWrapText(fullText, maxW) {
+  if (fullText === "") return [""];
+  var lines = [], pos = 0, n = fullText.length;
+  var guard = 0;
+  while (pos < n && guard++ <= n + 10) {
+    var w = 0, end = pos, lastBreakEnd = -1;
+    for (var k = pos; k < n; k++) {
+      var cw = pcCharWidth(fullText[k]);
+      if (w + cw > maxW && k > pos) break;
+      w += cw;
+      end = k + 1;
+      var ch = fullText[k];
+      if (ch === " ") {
+        // Prefer breaking after " > " (end of separator) or after any space.
+        lastBreakEnd = end;
+      }
+    }
+    if (end >= n) {
+      lines.push(fullText.slice(pos));
+      break;
+    }
+    var breakAt = (lastBreakEnd > pos) ? lastBreakEnd : end;
+    if (breakAt <= pos) breakAt = Math.min(n, pos + 1);
+    lines.push(fullText.slice(pos, breakAt));
+    pos = breakAt;
   }
-  var i = PC.lastHover;
-  var pct = (100 * PC.lastCnt[i] / (PC.lastGrand || 1)).toFixed(2);
-  el.textContent = PC.names[i] + " — " + Math.round(PC.lastCnt[i]) + " samples (" + pct + "%)";
+  return lines;
+}
+
+function pcFillGroupLines(groupId, lines, firstY, lineH, fontSize) {
+  var group = document.getElementById(groupId);
+  if (!group) return;
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  // Keep non-<text> children (e.g. <title>); replace <text> children with fresh ones.
+  for (var r = group.children.length - 1; r >= 0; r--) {
+    if (group.children[r].tagName && group.children[r].tagName.toLowerCase() === "text") {
+      group.removeChild(group.children[r]);
+    }
+  }
+  for (var i = 0; i < lines.length; i++) {
+    var tEl = document.createElementNS(SVG_NS, "text");
+    tEl.setAttribute("x", String(PC.meta.marginX || 10));
+    tEl.setAttribute("y", (firstY + i * lineH).toFixed(1));
+    tEl.setAttribute("font-size", String(fontSize));
+    tEl.textContent = lines[i];
+    group.appendChild(tEl);
+  }
+}
+
+function pcRenderInfoLines() {
+  var M = PC.meta;
+  var i = PC.selected;
+  if (i === undefined || i < 0 || i >= M.nf || PC.lastCnt === undefined || PC.lastCnt[i] === undefined) {
+    i = (PC.zoomNode >= 0 && PC.zoomNode < M.nf) ? PC.zoomNode : 0;
+  }
+  var val = PC.lastCnt[i] || 0;
+  var selfV = (PC.lastSelf && PC.lastSelf[i] !== undefined) ? PC.lastSelf[i] : 0;
+  var pct = (100 * val / (PC.lastGrand || 1)).toFixed(2);
+  var nKids = (PC.kidsOf && PC.kidsOf[i]) ? PC.kidsOf[i].length : 0;
+  var stats = "value: " + Math.round(val) + "  self: " + Math.round(selfV) +
+    "  focus: " + pct + "%  children: " + nKids;
+  var selFull = "selected: " + PC.names[i] + "   " + stats;
+
+  var parts = [], p = i, guard = 0;
+  while (p >= 0 && guard++ <= M.nf) {
+    parts.push(PC.names[p]);
+    p = PC.parent[p];
+  }
+  parts.reverse();
+  var pathFull = parts.join(" > ");
+
+  var selTitle = document.getElementById("pc-selected-title");
+  var pathTitle = document.getElementById("pc-path-title");
+  if (selTitle) selTitle.textContent = selFull;
+  if (pathTitle) pathTitle.textContent = "path: " + pathFull;
+
+  // Wrap within innerW (~6.8px per char for Verdana 11-12px -> conservative budget).
+  var maxW = Math.max(40, Math.floor((M.innerW - 8) / 7.5));
+  var selLines = pcWrapText(selFull, maxW);
+  var pathLines = pcWrapText("path: " + pathFull, maxW);
+
+  pcFillGroupLines("pc-selected-group", selLines, 92, 15, 12);
+  pcFillGroupLines("pc-path-group", pathLines, 92 + selLines.length * 15, 15, 11);
+  return selLines.length + pathLines.length;
 }
 ]]></script>
-<rect x="0" y="0" width="__SVG_WIDTH__" height="__SVG_HEIGHT__" fill="url(#bg)"/>
+<rect id="pc-bg" x="0" y="0" width="__SVG_WIDTH__" height="__SVG_HEIGHT__" fill="url(#bg)"/>
 <text id="pc-title" x="__MARGINX__" y="24">__TITLE__</text>
 <text id="pc-sub" x="__MARGINX__" y="42">__SUBTITLE__</text>
 <foreignObject x="__MARGINX__" y="50" width="360" height="28">
@@ -525,8 +774,11 @@ function pcDetails() {
   </body>
 </foreignObject>
 <text id="pc-status" x="__RIGHT_X__" y="68" text-anchor="end">__INIT_STATUS__</text>
+__INFO_SVG__
 
-<g id="pc-timebar">
+<g id="pc-frames">__RECTS_SVG__</g>
+
+<g id="pc-timebar" transform="translate(0,__TL_Y__)">
   <rect id="tl-bg" x="__MARGINX__" y="__HIST_Y__" width="__INNER_W__" height="__TB_H__" fill="#fafafa" stroke="#c8c8c8" stroke-width="0.5"/>
   <g id="pc-hist">__HIST_SVG__</g>
   <rect id="tl-shade-l" x="__MARGINX__" y="__HIST_Y__" width="0" height="__TB_H__" fill="#787878" fill-opacity="0.25" pointer-events="none"/>
@@ -538,9 +790,15 @@ function pcDetails() {
   <text id="tl-tick-1" x="__RIGHT_X__" y="__TICK_Y__" text-anchor="end" font-size="10" fill="#666">__T1_LABEL__</text>
 </g>
 
-<text id="pc-details" x="__MARGINX__" y="__DETAILS_Y__" font-size="11" fill="#333">Drag on time bar to select window; click a frame to zoom.</text>
-<g id="pc-frames">__RECTS_SVG__</g>
-
-__CPU_PANEL_SVG__
+<g id="cpu-fixed-panel" transform="translate(0,__CPU_PANEL_Y__)">
+  <rect id="cpu-panel-bg" x="0" y="0" width="__SVG_WIDTH__" height="__PANEL_H__" fill="#ffffff" stroke="#5dade2" stroke-width="1.5"/>
+  <text id="cpu-panel-title" x="__MARGINX__" y="15" font-size="11" fill="#333" font-weight="bold">CPUs (__NCPU_LABEL__) — click to toggle (multi-select) · drag to sweep · double-click isolate · Ctrl-click solo</text>
+  <g id="cpu-panel-btns">
+    <g id="ext-cpu-all" class="ext-btn" style="cursor:pointer"><rect x="__BTN_ALL_X__" y="2" width="40" height="15" rx="2" fill="#f0f0f0" stroke="#bebebe"/><text x="__BTN_ALL_TX__" y="13" font-size="10" fill="#333" text-anchor="middle" pointer-events="none">All</text></g>
+    <g id="ext-cpu-none" class="ext-btn" style="cursor:pointer"><rect x="__BTN_NONE_X__" y="2" width="42" height="15" rx="2" fill="#f0f0f0" stroke="#bebebe"/><text x="__BTN_NONE_TX__" y="13" font-size="10" fill="#333" text-anchor="middle" pointer-events="none">None</text></g>
+    <g id="ext-cpu-invert" class="ext-btn" style="cursor:pointer"><rect x="__BTN_INV_X__" y="2" width="46" height="15" rx="2" fill="#f0f0f0" stroke="#bebebe"/><text x="__BTN_INV_TX__" y="13" font-size="10" fill="#333" text-anchor="middle" pointer-events="none">Invert</text></g>
+  </g>
+  <g id="cpu-cells-group">__CPU_CELLS_SVG__</g>
+</g>
 </svg>
 `

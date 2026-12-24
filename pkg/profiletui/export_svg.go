@@ -230,39 +230,60 @@ func buildTimelineSVG(srcPath, outPath string, entries map[string]int64, tl *Tim
 	if grand <= 0 {
 		grand = 1
 	}
-	xpos := make([]float64, len(tm.tree))
-	cursor := make([]float64, len(tm.tree))
-	// Self weight sits at the left edge of each node; children follow immediately after.
+	// Compute selfW per node: count credited directly to node minus nothing (cntAll[i] here is rolled up;
+	// exact self weight of node = sum of cells whose frame == i, because cells are attributed to exact leaf frame).
 	selfW := make([]float64, len(tm.tree))
-	for i := range tm.tree {
-		selfW[i] = cntAll[i]
+	for _, c := range cells {
+		selfW[c.f] += float64(cellMap[c])
 	}
-	for i, p := range parents {
-		if p >= 0 {
-			selfW[p] -= cntAll[i]
+	xpos := make([]float64, len(tm.tree))
+	widths := make([]float64, len(tm.tree))
+	// Recursive layout matching TUI renderFlamegraph() and JS layoutNode().
+	var layoutFn func(n int, left, width float64, depth int)
+	layoutFn = func(n int, left, width float64, depth int) {
+		xpos[n] = left
+		widths[n] = width
+		// children of n are already sorted alphabetically in tm.tree (preorder).
+		// Collect direct children indices:
+		kids := []int{}
+		for j := n + 1; j < len(tm.tree); j++ {
+			p := parents[j]
+			if p == n {
+				kids = append(kids, j)
+			} else if p < n && p != -1 {
+				// In preorder, once we hit a node whose parent chain leaves n, break.
+				// Find whether j is still in subtree of n by walking parent chain:
+				inSub := false
+				pp := parents[j]
+				for pp >= 0 {
+					if pp == n {
+						inSub = true
+						break
+					}
+					pp = parents[pp]
+				}
+				if !inSub {
+					break
+				}
+			}
+		}
+		cur := left + selfW[n]
+		for _, ch := range kids {
+			layoutFn(ch, cur, cntAll[ch], depth+1)
+			cur += cntAll[ch]
 		}
 	}
-	for i := range selfW {
-		if selfW[i] < 0 {
-			selfW[i] = 0
-		}
-	}
-	cursor[0] = selfW[0]
-	for i := 1; i < len(tm.tree); i++ {
-		p := parents[i]
-		if p < 0 {
-			continue
-		}
-		xpos[i] = cursor[p]
-		cursor[p] += cntAll[i]
-	}
+	layoutFn(0, 0, grand, 0)
 
-	yTop := 196.0
-	histH := 38.0
-	histY := 84.0
-	tbH := 50.0
-	tickY := histY + tbH - 4.0
-	detailsY := yTop - 8.0
+	// Layout top-to-bottom:
+	//   title/subtitle/search/status -> selected line -> path line -> flamegraph -> [pinned timeline + CPU panel]
+	selLines := buildInfoLines("selected: "+firstFrameLabel(tm.tree)+"   value: "+strconv.FormatInt(tm.tree[0].Value, 10)+"  self: "+strconv.FormatInt(tm.tree[0].Self, 10)+"  focus: 100.00%  children: "+strconv.Itoa(len(tm.tree[0].Children)), "path: "+firstFrameLabel(tm.tree), svgInnerW)
+	yTop := 92.0 + float64(len(selLines))*15.0
+	histH := 36.0
+	tbH := 44.0
+	tlLocalY := 4.0 // histogram bars / selection rects y inside #pc-timebar group
+	tlGroupH := 62.0
+	histY := 0.0 // kept in meta for reference; positions inside #pc-timebar are local
 
 	// Histogram bars
 	var histSVG strings.Builder
@@ -285,24 +306,18 @@ func buildTimelineSVG(srcPath, outPath string, entries map[string]int64, tl *Tim
 		}
 		x := float64(svgMarginX) + float64(b)*barW
 		histSVG.WriteString(fmt.Sprintf("<rect class=\"hbar\" x=\"%.2f\" y=\"%.2f\" width=\"%.2f\" height=\"%.2f\" fill=\"#a0afc8\"/>",
-			x, histY+histH-h, math.Max(barW, 1.0), h))
-	}
-
-	// CPU buttons
-	var cpuSVG strings.Builder
-	cpusToShow := cpuList
-	if len(cpusToShow) > 40 {
-		cpusToShow = cpusToShow[:40]
-	}
-	for i, c := range cpusToShow {
-		cx := float64(svgMarginX) + float64(i)*34
-		cpuSVG.WriteString(fmt.Sprintf("<g class=\"cpu-btn\" data-ci=\"%d\" style=\"cursor:pointer\"><rect x=\"%.1f\" y=\"68\" width=\"30\" height=\"18\" rx=\"2\" fill=\"#5dade2\"/><text x=\"%.1f\" y=\"81\" text-anchor=\"middle\" font-size=\"11\" fill=\"white\" pointer-events=\"none\">%d</text></g>",
-			i, cx, cx+15, c))
+			x, tlLocalY+histH-h, math.Max(barW, 1.0), h))
 	}
 
 	for i, n := range tm.tree {
-		x := svgMarginX + xpos[i]/grand*svgInnerW
-		w := cntAll[i] / grand * svgInnerW
+		x := float64(svgMarginX) + xpos[i]/grand*float64(svgInnerW)
+		w := widths[i] / grand * float64(svgInnerW)
+		if w < 0.01 {
+			w = 0.01
+		}
+		if x+w > float64(svgWidth-svgMarginX) {
+			w = float64(svgWidth-svgMarginX) - x
+		}
 		if w < 0.01 {
 			w = 0.01
 		}
@@ -312,16 +327,22 @@ func buildTimelineSVG(srcPath, outPath string, entries map[string]int64, tl *Tim
 			i, escapeXML(n.Label), x, y, w, svgFrameH-1, color, x+3, y+13, escapeXML(shorten(n.Label, int(w/7.2)))))
 	}
 
-	graphBottom := yTop + float64(maxDepth+1)*svgFrameH + 8.0
-	cpuPanelSVG, cpuBottom := buildCPUPanelSVG(cpuList, graphBottom, noTime)
-	svgHeight := int(math.Max(cpuBottom+20, graphBottom+20))
+	graphBottom := yTop + float64(maxDepth+1)*svgFrameH
+	cpuCellsSVG, cpuPanelH := buildCPUColumnsSVG(cpuList, noTime)
+	// Static (non-JS) fallback stacks timeline + CPU panel near the bottom of the initial canvas.
+	// In browsers, JS pinCpuPanel() pins both to the bottom of the viewport independently of flamegraph size.
+	dockH := tlGroupH + 6.0 + cpuPanelH
+	svgHeight := int(math.Ceil(math.Max(graphBottom+dockH+24.0, 900.0)))
+	cpuPanelY := float64(svgHeight) - cpuPanelH - 8.0
+	tlTop := cpuPanelY - 6.0 - tlGroupH
 	t0ms := tlStart(tl) / 1000000
 	_, tzSec := time.Now().Local().Zone()
 	tzName := time.Now().Local().Format("MST")
-	metaJSON := fmt.Sprintf(`{"nf":%d,"nb":%d,"t0ms":%d,"span":%d,"noTime":%t,"ncpu":%d,"innerW":%d,"marginX":%d,"histY":%d,"histH":%d,"minW":0.6,"tzSec":%d}`,
-		len(tm.tree), tlNB, t0ms, tlSpan(tl), noTime, len(cpuList), int(svgInnerW), svgMarginX, int(histY), int(histH), tzSec)
-	subTitleTz := fmt.Sprintf("Drag on timeline to select window (dbl-click resets) | Click frame to zoom | CPU panel is below the flamegraph | Times in %s", tzName)
+	metaJSON := fmt.Sprintf(`{"nf":%d,"nb":%d,"t0ms":%d,"span":%d,"noTime":%t,"ncpu":%d,"innerW":%d,"marginX":%d,"histY":%.1f,"histH":%d,"minW":0.6,"tzSec":%d}`,
+		len(tm.tree), tlNB, t0ms, tlSpan(tl), noTime, len(cpuList), int(svgInnerW), svgMarginX, tlLocalY, int(histH), tzSec)
+	subTitleTz := fmt.Sprintf("Timeline & CPUs fixed at bottom of window | Drag timeline to select (dbl-click resets) | Click frame to zoom | %s", tzName)
 
+	metaJSON = strings.Replace(metaJSON, `"minW":0.6`, fmt.Sprintf(`"minW":0.6,"svgW":%d,"svgH":%d,"panelH":%.1f,"yTop":%.1f,"frameH":%.1f,"tlGroupH":%.1f,"cpuNaturalY":%.1f`, svgWidth, svgHeight, cpuPanelH, yTop, float64(svgFrameH), tlGroupH, cpuPanelY), 1)
 	svg := svgTemplate
 	initStatus := "initializing..."
 	if !noTime {
@@ -342,15 +363,25 @@ func buildTimelineSVG(srcPath, outPath string, entries map[string]int64, tl *Tim
 		"__HIST_Y__":        strconv.FormatInt(int64(histY), 10),
 		"__HIST_H__":        strconv.FormatInt(int64(histH), 10),
 		"__TB_H__":          strconv.FormatInt(int64(tbH), 10),
-		"__TICK_Y__":        strconv.FormatInt(int64(tickY), 10),
-		"__DETAILS_Y__":     strconv.FormatInt(int64(detailsY), 10),
+		"__TL_Y__":          fmt.Sprintf("%.1f", tlTop),
+		"__TICK_Y__":        fmt.Sprintf("%.1f", tlLocalY+tbH+9.0),
+		"__INFO_SVG__":      buildInfoSVG(selLines, yTop),
+		"__CPU_PANEL_Y__":   fmt.Sprintf("%.1f", cpuPanelY),
 		"__T0_LABEL__":      escapeXML(t0Label),
 		"__T1_LABEL__":      escapeXML(t1Label),
 		"__SUBTITLE__":      escapeXML(subTitleTz),
 		"__INIT_STATUS__":   escapeXML(initStatus),
 		"__TITLE__":         escapeXML("profile-capture flamegraph - " + filepathBase(srcPath)),
 		"__HIST_SVG__":      histSVG.String(),
-		"__CPU_PANEL_SVG__": cpuPanelSVG,
+		"__CPU_CELLS_SVG__": cpuCellsSVG,
+		"__PANEL_H__":       strconv.FormatInt(int64(cpuPanelH), 10),
+		"__NCPU_LABEL__":    strconv.Itoa(len(cpuList)),
+		"__BTN_ALL_X__":     strconv.Itoa(svgWidth - svgMarginX - 144),
+		"__BTN_ALL_TX__":    strconv.Itoa(svgWidth - svgMarginX - 144 + 20),
+		"__BTN_NONE_X__":    strconv.Itoa(svgWidth - svgMarginX - 100),
+		"__BTN_NONE_TX__":   strconv.Itoa(svgWidth - svgMarginX - 100 + 21),
+		"__BTN_INV_X__":     strconv.Itoa(svgWidth - svgMarginX - 54),
+		"__BTN_INV_TX__":    strconv.Itoa(svgWidth - svgMarginX - 54 + 23),
 		"__RECTS_SVG__":     rects.String(),
 		"__META_JSON__":     metaJSON,
 		"__NAMES_JSON__":    string(namesJSON),
@@ -411,6 +442,60 @@ func exactFrameForStackWithIndex(indexByNode map[*Node]int, root *Node, stackTex
 	return 0
 }
 
+func firstFrameLabel(tree []*Node) string {
+	if len(tree) == 0 || tree[0] == nil {
+		return ""
+	}
+	return tree[0].Label
+}
+
+func buildInfoLines(selText, pathText string, innerW int64) []string {
+	maxChars := int(innerW-8) / 7
+	if maxChars < 40 {
+		maxChars = 40
+	}
+	var out []string
+	for _, s := range []string{selText, pathText} {
+		r := []rune(s)
+		for len(r) > maxChars {
+			out = append(out, string(r[:maxChars]))
+			r = r[maxChars:]
+		}
+		out = append(out, string(r))
+	}
+	return out
+}
+
+func buildInfoSVG(lines []string, yTop float64) string {
+	var b strings.Builder
+	firstY := yTop - 14.0
+	b.WriteString(`<g id="pc-selected-group" font-family="Verdana, Arial, sans-serif" font-size="12" fill="#1a252f" font-weight="bold"><title id="pc-selected-title">` + escapeXML(firstFrameLabelText(lines)) + `</title>`)
+	if len(lines) > 0 {
+		fmt.Fprintf(&b, `<text x="%d" y="%.1f" font-size="12">%s</text>`, svgMarginX, firstY, escapeXML(lines[0]))
+	}
+	b.WriteString(`</g>`)
+	b.WriteString(`<g id="pc-path-group" font-family="Verdana, Arial, sans-serif" font-size="11" fill="#444444"><title id="pc-path-title">path: ` + escapeXML(firstFrameLabelPath(lines)) + `</title>`)
+	for i := 1; i < len(lines); i++ {
+		fmt.Fprintf(&b, `<text x="%d" y="%.1f" font-size="11">%s</text>`, svgMarginX, firstY+float64(i)*15, escapeXML(lines[i]))
+	}
+	b.WriteString(`</g>`)
+	return b.String()
+}
+
+func firstFrameLabelText(lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	return lines[0]
+}
+
+func firstFrameLabelPath(lines []string) string {
+	if len(lines) <= 1 {
+		return ""
+	}
+	return strings.TrimPrefix(lines[1], "path: ")
+}
+
 func tlStart(tl *Timeline) int64 {
 	if tl == nil {
 		return 0
@@ -443,66 +528,34 @@ func shorten(s string, maxChars int) string {
 	return string(r[:maxChars-3]) + "..."
 }
 
-func buildCPUPanelSVG(cpus []int, yBase float64, noTime bool) (string, float64) {
+func buildCPUColumnsSVG(cpus []int, noTime bool) (string, float64) {
 	if len(cpus) == 0 || (len(cpus) == 1 && cpus[0] == 0 && noTime) {
-		return "", yBase
+		return "", 36.0
 	}
-	labelY := yBase + 20.0
-	gridY := labelY + 6.0
-	maxCPU := cpus[len(cpus)-1]
-	labelNeeds := 24.0
-	if maxCPU >= 100 {
-		labelNeeds = 25.0
-	} else if maxCPU >= 10 {
-		labelNeeds = 20.0
-	}
-
-	cell := 8.0
-	perRow := 1
-	labelled := false
-	sizes := []float64{24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4}
-	for _, c := range sizes {
-		pr := int((float64(svgInnerW) + 1) / (c + 1))
-		if pr < 1 {
-			continue
-		}
-		rows := (len(cpus) + pr - 1) / pr
-		if rows <= 8 {
-			cell = c
-			perRow = pr
-			labelled = c >= labelNeeds
-			break
+	rows := 1
+	if len(cpus) > 64 {
+		rows = (len(cpus) + 63) / 64
+		if rows > 4 {
+			rows = 4
 		}
 	}
-	rows := (len(cpus) + perRow - 1) / perRow
+	perRow := (len(cpus) + rows - 1) / rows
+	cellW := (float64(svgInnerW) - 4) / float64(perRow)
+	if cellW > 34 {
+		cellW = 34
+	}
+	gap := 2.0
+	pitch := cellW + gap
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "<g id=\"ext-cpus\"><text x=\"%d\" y=\"%.1f\" font-size=\"11\" fill=\"#444\">CPUs (%d): click to toggle, drag to sweep, double-click to isolate, right-click to solo</text>\n",
-		svgMarginX, labelY, len(cpus))
-
-	bx := float64(svgWidth - svgMarginX)
-	for _, btn := range []struct{ id, label string }{
-		{"ext-cpu-invert", "invert"}, {"ext-cpu-none", "none"}, {"ext-cpu-all", "all"},
-	} {
-		w := float64(len(btn.label))*12*0.62 + 10
-		bx -= w + 4
-		fmt.Fprintf(&sb, "<g id=\"%s\" class=\"ext-btn\"><rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"17\" rx=\"2\"/><text x=\"%.1f\" y=\"%.1f\">%s</text></g>\n",
-			btn.id, bx, labelY-12, w, bx+w/2, labelY, btn.label)
-	}
-
-	sb.WriteString("<g id=\"ext-cpu-grid\">\n")
 	for i, cpu := range cpus {
 		r := i / perRow
 		c := i % perRow
-		x := float64(svgMarginX) + float64(c)*(cell+1)
-		y := gridY + float64(r)*(cell+1)
-		fmt.Fprintf(&sb, "<g class=\"ext-cpu\" data-cpu=\"%d\"><title>CPU %d</title><rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" fill=\"#5dade2\"/>",
-			cpu, cpu, x, y, cell, cell)
-		if labelled {
-			fmt.Fprintf(&sb, "<text x=\"%.1f\" y=\"%.1f\">%d</text>", x+cell/2, y+cell-3, cpu)
-		}
-		sb.WriteString("</g>\n")
+		x := float64(svgMarginX) + float64(c)*pitch
+		y := 22.0 + float64(r)*17.0
+		fmt.Fprintf(&sb, `<g class="pc-cpu-cell" data-cpu="%d" style="cursor:pointer"><title>CPU %d (click to toggle, double-click to isolate)</title><rect x="%.1f" y="%.1f" width="%.1f" height="15" rx="2" fill="#5dade2" stroke="#d35400" stroke-width="0.6"/><text x="%.1f" y="%.1f" font-size="9" text-anchor="middle" fill="#fff" pointer-events="none">%d</text></g>`+"\n",
+			cpu, cpu, x, y, cellW, x+cellW/2, y+11, cpu)
 	}
-	sb.WriteString("</g></g>\n")
-	return sb.String(), gridY + float64(rows)*(cell+1)
+	panelH := 22.0 + float64(rows)*17.0 + 4.0
+	return sb.String(), panelH
 }
