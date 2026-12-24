@@ -84,6 +84,13 @@ func (t *Times) MonitorInterval() time.Duration { return t.monitorInterval }
 
 func (t *Times) TracePollInterval() time.Duration { return t.tracePollInterval }
 
+// SetTracePollInterval overrides the default trace ring buffer poll interval.
+func (t *Times) SetTracePollInterval(d time.Duration) {
+	if d > 0 {
+		t.tracePollInterval = d
+	}
+}
+
 func (t *Times) ReportInterval() time.Duration { return t.reportInterval }
 
 func (t *Times) GRPCConnectionTimeout() time.Duration { return t.grpcConnectionTimeout }

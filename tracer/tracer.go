@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -32,6 +33,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo"
 	"go.opentelemetry.io/ebpf-profiler/periodiccaller"
+	"go.opentelemetry.io/ebpf-profiler/process"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
 	pmebpf "go.opentelemetry.io/ebpf-profiler/processmanager/ebpf"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
@@ -115,6 +117,9 @@ type Tracer struct {
 	intervals Intervals
 
 	hasBatchOperations bool
+	pidFilter          func(pid, tid libpf.PID) bool
+	traceLostEvents    *atomic.Uint64
+	traceReadErrors    *atomic.Uint64
 
 	// samplesPerSecond holds the configured number of samples per second.
 	samplesPerSecond int
@@ -183,6 +188,10 @@ type Config struct {
 	// LoadProbe indicates whether the generic eBPF program should be loaded
 	// without being attached to something.
 	LoadProbe bool
+	// PIDFilter, when non-nil, is used to drop PID sync notifications from
+	// processes outside the target set before they enter the synchronization
+	// queue. This avoids unrelated processes starving target PIDs on busy hosts.
+	PIDFilter func(pid, tid libpf.PID) bool
 }
 
 // hookPoint specifies the group and name of the hooked point in the kernel.
@@ -280,6 +289,7 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		samplesPerSecond:       cfg.SamplesPerSecond,
 		probabilisticInterval:  cfg.ProbabilisticInterval,
 		probabilisticThreshold: cfg.ProbabilisticThreshold,
+		pidFilter:              cfg.PIDFilter,
 		done:                   make(chan libpf.Void),
 	}
 
@@ -1140,8 +1150,15 @@ func (t *Tracer) StartMapMonitors(ctx context.Context, traceOutChan chan<- *libp
 			}
 
 			for _, pidTid := range pidEvents {
+				if t.pidFilter != nil && !t.pidFilter(pidTid.PID(), pidTid.TID()) {
+					continue
+				}
 				log.Debugf("=> %v", pidTid)
-				t.pidEvents <- pidTid
+				select {
+				case t.pidEvents <- pidTid:
+				default:
+					// Drop non-critical sync events rather than blocking PID map iteration.
+				}
 			}
 
 			// Keep the underlying array alive to avoid GC pressure
@@ -1399,4 +1416,24 @@ func (t *Tracer) HandleTrace(bpfTrace *libpf.EbpfTrace) {
 	// Reclaim the EbpfTrace
 	bpfTrace.KernelFrames = bpfTrace.KernelFrames[0:0]
 	t.tracePool.Put(bpfTrace)
+}
+
+// TraceEventStats returns cumulative lost perf samples and read errors from the trace event reader.
+func (t *Tracer) TraceEventStats() (lost, readErr uint64) {
+	if t.traceLostEvents != nil {
+		lost = t.traceLostEvents.Load()
+	}
+	if t.traceReadErrors != nil {
+		readErr = t.traceReadErrors.Load()
+	}
+	return
+}
+
+// SyncProcesses synchronizes the given PIDs immediately, allowing callers that
+// target specific processes to pre-populate mappings without waiting for eBPF
+// sampling notifications.
+func (t *Tracer) SyncProcesses(targets []libpf.PIDTID) {
+	for _, pidTid := range targets {
+		t.processManager.SynchronizeProcess(process.New(pidTid.PID(), pidTid.TID()))
+	}
 }

@@ -65,6 +65,9 @@ func (c *Controller) Start(ctx context.Context) error {
 
 	intervals := times.New(c.config.ReporterInterval, c.config.MonitorInterval,
 		c.config.ProbabilisticInterval)
+	if c.config.TracePollInterval > 0 {
+		intervals.SetTracePollInterval(c.config.TracePollInterval)
+	}
 
 	ctx, c.cancelFunc = context.WithCancel(ctx)
 
@@ -109,6 +112,7 @@ func (c *Controller) Start(ctx context.Context) error {
 		ProbeLinks:             c.config.ProbeLinks,
 		LoadProbe:              c.config.LoadProbe,
 		ExecutableReporter:     c.config.ExecutableReporter,
+		PIDFilter:              c.config.PIDFilter,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to load eBPF tracer: %w", err)
@@ -119,6 +123,9 @@ func (c *Controller) Start(ctx context.Context) error {
 	now := time.Now()
 
 	trc.StartPIDEventProcessor(ctx)
+	if len(c.config.InitialSyncPIDs) > 0 {
+		trc.SyncProcesses(c.config.InitialSyncPIDs)
+	}
 
 	metrics.Add(metrics.IDProcPIDStartupMs, metrics.MetricValue(time.Since(now).Milliseconds()))
 	log.Debug("Completed initial PID listing")
@@ -212,4 +219,12 @@ func (c *Controller) startTraceHandling(ctx context.Context, trc *tracer.Tracer)
 	}()
 
 	return nil
+}
+
+// TraceEventStats returns lost perf samples and reader errors from the underlying tracer.
+func (c *Controller) TraceEventStats() (lost, readErr uint64) {
+	if c.tracer != nil {
+		return c.tracer.TraceEventStats()
+	}
+	return 0, 0
 }

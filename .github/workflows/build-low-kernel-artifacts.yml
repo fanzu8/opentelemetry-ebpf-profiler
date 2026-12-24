@@ -9,7 +9,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-amd64:
@@ -25,30 +25,37 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
-      - name: Build ebpf-profiler
+      - name: Build and package
         env:
           GOOS: linux
           GOARCH: amd64
           CGO_ENABLED: "0"
         run: |
           set -euo pipefail
-          mkdir -p dist
-          VERSION="${GITHUB_REF_NAME:-dev}"
-          REVISION="${GITHUB_SHA::8}"
-          BUILD_TIMESTAMP="$(date +%s)"
-          go build -buildvcs=false -trimpath -tags 'osusergo,netgo' \
-            -ldflags "-s -w -extldflags=-static -X go.opentelemetry.io/ebpf-profiler/vc.version=${VERSION} -X go.opentelemetry.io/ebpf-profiler/vc.revision=${REVISION} -X go.opentelemetry.io/ebpf-profiler/vc.buildTimestamp=${BUILD_TIMESTAMP}" \
-            -o dist/ebpf-profiler-linux-amd64 .
-          cp support/ebpf/tracer.ebpf.amd64 dist/
+          mkdir -p dist/pkg
           go build -buildvcs=false -trimpath -tags 'osusergo,netgo' \
             -ldflags "-s -w -extldflags=-static" \
-            -o dist/profile-capture-linux-amd64 ./cmd/profile-capture
-          ./dist/ebpf-profiler-linux-amd64 -version
-          sha256sum dist/* > dist/SHA256SUMS
+            -o dist/pkg/profile-capture ./cmd/profile-capture
+          chmod 0755 dist/pkg/profile-capture
+          (cd dist/pkg && ./profile-capture --help >/dev/null 2>&1)
+          tar -C dist/pkg -czf dist/profile-capture-linux-amd64.tar.gz profile-capture
+          tar -tvzf dist/profile-capture-linux-amd64.tar.gz | grep -q '^-rwxr-xr-x'
 
-      - name: Upload artifacts
+      - name: Upload build artifacts
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: ebpf-profiler-linux-amd64
-          path: dist/*
+          name: profile-capture
+          path: dist/profile-capture-linux-amd64.tar.gz
           if-no-files-found: error
+
+      - name: Publish GitHub Release on tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/profile-capture-linux-amd64.tar.gz \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file RELEASE_NOTES.md \
+            --verify-tag

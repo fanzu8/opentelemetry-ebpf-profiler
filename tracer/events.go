@@ -139,12 +139,41 @@ func startPerfEventMonitor(ctx context.Context, perfEventMap *ebpf.Map,
 //
 // Returns a function that can be called to retrieve perf event array
 // error counts.
+// ringBufferSizeForSamples calculates a bounded per-CPU perf ring buffer size.
+// Scaling linearly with Sizeof_Trace (25KB per trace) for high sampling rates
+// requests tens of MBs of contiguous kernel pages per CPU and can fail with
+// ENOMEM during mmap. Capping the buffer at 4MB per CPU keeps memory usage
+// bounded while still buffering hundreds of traces between 250ms poll ticks.
+func ringBufferSizeForSamples(samplesPerSecond int) int {
+	const (
+		minBuffer = 1 << 20 // 1 MB
+		maxBuffer = 4 << 20 // 4 MB
+	)
+	if samplesPerSecond < 1 {
+		samplesPerSecond = 1
+	}
+	// Estimate 0.25s worth of traces at ~1024 bytes per trace on average.
+	desired := samplesPerSecond * 2048
+	if desired < minBuffer {
+		return minBuffer
+	}
+	if desired >= maxBuffer {
+		return maxBuffer
+	}
+	// Round up to power of two so perf mmap doesn't double-buffer non-aligned sizes.
+	n := minBuffer
+	for n < desired {
+		n <<= 1
+	}
+	return n
+}
+
 func (t *Tracer) startTraceEventMonitor(ctx context.Context,
 	traceOutChan chan<- *libpf.EbpfTrace,
 ) (func() []metrics.Metric, error) {
 	eventsMap := t.ebpfMaps["trace_events"]
-	eventReader, err := perf.NewReader(eventsMap,
-		t.samplesPerSecond*support.Sizeof_Trace)
+	perCPUBuffer := ringBufferSizeForSamples(t.samplesPerSecond)
+	eventReader, err := perf.NewReader(eventsMap, perCPUBuffer)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to setup perf reporting via %s: %v", eventsMap, err)
 	}
@@ -155,6 +184,9 @@ func (t *Tracer) startTraceEventMonitor(ctx context.Context,
 	eventReader.SetDeadline(time.Unix(1, 0))
 
 	var lostEventsCount, readErrorCount, noDataCount atomic.Uint64
+	var cumLost, cumReadErr atomic.Uint64
+	t.traceLostEvents = &cumLost
+	t.traceReadErrors = &cumReadErr
 	go func() {
 		var data perf.Record
 		var oldKTime, minKTime int64
@@ -190,6 +222,7 @@ func (t *Tracer) startTraceEventMonitor(ctx context.Context,
 				if err = eventReader.ReadInto(&data); err != nil {
 					if !errors.Is(err, os.ErrDeadlineExceeded) {
 						readErrorCount.Add(1)
+						cumReadErr.Add(1)
 					}
 					break
 				}
@@ -209,6 +242,7 @@ func (t *Tracer) startTraceEventMonitor(ctx context.Context,
 				// for the data volumes that off-cpu profiling can generate and should be revisited.
 				if data.LostSamples != 0 {
 					lostEventsCount.Add(data.LostSamples)
+					cumLost.Add(data.LostSamples)
 					continue
 				}
 				if len(data.RawSample) == 0 {

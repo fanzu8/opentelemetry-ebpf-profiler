@@ -8,6 +8,7 @@ import (
 
 	"go.opentelemetry.io/collector/consumer/xconsumer"
 	"go.opentelemetry.io/ebpf-profiler/collector/config"
+	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
 )
 
@@ -21,6 +22,11 @@ type Config struct {
 
 	ExecutableReporter reporter.ExecutableReporter
 	OnShutdown         func() error
+
+	// PIDFilter and InitialSyncPIDs restrict PID mapping synchronization to
+	// target processes (used by single-command ad-hoc captures).
+	PIDFilter       func(pid, tid libpf.PID) bool
+	InitialSyncPIDs []libpf.PIDTID
 
 	// If ReporterFactory is set, it will be used to create a Reporter and set it as the Reporter field.
 	// Either ReporterFactory or Reporter must be set. If both are set, ReporterFactory will be used.

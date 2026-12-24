@@ -14,3 +14,4 @@ cmd/otelcol-ebpf-profiler/*.go
 cmd/otelcol-ebpf-profiler/go.mod
 cmd/otelcol-ebpf-profiler/go.sum
 otelcol-ebpf-profiler
+/profile-capture

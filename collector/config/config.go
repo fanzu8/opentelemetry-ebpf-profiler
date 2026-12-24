@@ -45,6 +45,7 @@ type Config struct {
 	ReporterInterval       time.Duration `mapstructure:"reporter_interval"`
 	ReporterJitter         float64       `mapstructure:"reporter_jitter"`
 	MonitorInterval        time.Duration `mapstructure:"monitor_interval"`
+	TracePollInterval      time.Duration `mapstructure:"trace_poll_interval"`
 	SamplesPerSecond       int           `mapstructure:"samples_per_second"`
 	ProbabilisticInterval  time.Duration `mapstructure:"probabilistic_interval"`
 	ProbabilisticThreshold uint          `mapstructure:"probabilistic_threshold"`

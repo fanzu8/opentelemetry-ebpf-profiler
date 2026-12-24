@@ -36,48 +36,48 @@ Run on older kernels with `-no-kernel-version-check`.
 ## Single-command ad-hoc capture
 
 `cmd/profile-capture` runs the eBPF tracer in-process and writes folded stacks
-directly, without a separate backend process. It supports filtering by PID,
-process name/comm/executable substring, or `OTEL_SERVICE_NAME`.
+directly, without a separate backend process. It supports filtering by PID/TID,
+thread name (`--t-comm`), process name/executable substring (`--process`),
+cgroup, or container ID.
 
 Build:
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
   -buildvcs=false -trimpath -tags 'osusergo,netgo' \
-  -o profile-capture-linux-amd64 ./cmd/profile-capture
+  -o profile-capture ./cmd/profile-capture
 ```
 
 Capture a specific PID for 3 minutes:
 
 ```bash
-sudo ./profile-capture-linux-amd64 \
+./profile-capture \
   --pid 12345 \
   --duration 3m \
-  --samples-per-second 20 \
+  --samples-per-second 99 \
   --output /tmp/profile.collapsed \
-  --raw /tmp/profile.raw.jsonl
+  --jsonl /tmp/profile.raw.jsonl
 ```
 
-Capture by process name or service:
+Capture by process name:
 
 ```bash
-sudo ./profile-capture-linux-amd64 --process php --duration 3m --output /tmp/php.collapsed
-sudo ./profile-capture-linux-amd64 --service php73-demo --duration 3m --output /tmp/php.collapsed
+./profile-capture --process php --duration 3m --output /tmp/php.collapsed
 ```
 
 Filters follow the same semantics and short aliases as bpfstack:
 
 - `--pid, -p` accepts comma-separated tgid/tid values
-- `--comm, -c` accepts repeatable/comma-separated glob patterns
+- `--t-comm, -c` matches thread name (comm) glob patterns, repeatable/comma-separated
 - `--cgroup, -C` matches the CPU cgroup path (substring or glob)
 - `--container-id, -cid` accepts comma-separated container IDs or hex prefixes (>= 6 chars)
 - `--duration, -i` accepts Go durations (`30s`, `3m`) or bare seconds (`180`)
-- `--output, -o`, `--raw, -r`, `--verbose, -v`
+- `--output, -o`, `--jsonl`, `--verbose, -v`
 
 Examples:
 
 ```bash
-sudo ./profile-capture-linux-amd64 -cid a1b2c3d4e5f6 -i 3m -o /tmp/c1.collapsed
-sudo ./profile-capture-linux-amd64 -C 'pod6a96cb0b' -i 3m -o /tmp/pod.collapsed
-sudo ./profile-capture-linux-amd64 -c 'php*' -p 1234,5678 -i 180 -o /tmp/php.collapsed
+./profile-capture -cid a1b2c3d4e5f6 -i 3m -o /tmp/c1.collapsed
+./profile-capture -C 'pod6a96cb0b' -i 3m -o /tmp/pod.collapsed
+./profile-capture --t-comm 'php*' -p 1234,5678 -i 180 -o /tmp/php.collapsed
 ```
