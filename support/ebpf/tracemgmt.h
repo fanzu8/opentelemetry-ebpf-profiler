@@ -33,13 +33,13 @@
 #endif // TESTING_COREDUMP
 
 // inverse_pac_mask is declared in native_stack_trace.ebpf.c
-extern u64 inverse_pac_mask;
+extern volatile u64 inverse_pac_mask;
 
 // task_stack_offset is declared in native_stack_trace.ebpf.c
-extern u32 task_stack_offset;
+extern volatile u32 task_stack_offset;
 
 // stack_ptregs_offset is declared in native_stack_trace.ebpf.c
-extern u32 stack_ptregs_offset;
+extern volatile u32 stack_ptregs_offset;
 
 // increment_metric increments the value of the given metricID by 1
 static inline EBPF_INLINE void increment_metric(u32 metricID)

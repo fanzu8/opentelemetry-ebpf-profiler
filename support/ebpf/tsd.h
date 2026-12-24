@@ -4,7 +4,7 @@
 #include "bpfdefs.h"
 
 // tpbase_offset is declared in native_stack_trace.ebpf.c
-extern u64 tpbase_offset;
+extern volatile u64 tpbase_offset;
 
 // tsd_read reads from the Thread Specific Data location associated with the provided key.
 static inline EBPF_INLINE int

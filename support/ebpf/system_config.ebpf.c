@@ -28,6 +28,10 @@ int read_kernel_memory(UNUSED void *ctx)
     return 0;
   }
 
+  // Keep a reference to the .rodata.var map in the system analysis programs
+  // so the loader can associate it even when debug prints are compiled out.
+  (void)with_debug_output;
+
   if (sys->pid != (bpf_get_current_pid_tgid() >> 32)) {
     // Execute the hook only in the context of requesting task.
     return 0;
@@ -59,6 +63,10 @@ int read_task_struct(struct bpf_raw_tracepoint_args *ctx)
     // Not reachable. The one array element always exists.
     return 0;
   }
+
+  // Keep a reference to the .rodata.var map in the system analysis programs
+  // so the loader can associate it even when debug prints are compiled out.
+  (void)with_debug_output;
 
   if (sys->pid != (bpf_get_current_pid_tgid() >> 32)) {
     // Execute the hook only in the context of requesting task.

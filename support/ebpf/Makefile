@@ -60,6 +60,10 @@ amd64:
 arm64:
 	$(MAKE) TARGET_ARCH=arm64
 
+.PHONY: low-kernel-amd64
+low-kernel-amd64:
+	./build-low-kernel.sh
+
 errors.h: ../../tools/errors-codegen/errors.json
 	go run ../../tools/errors-codegen/main.go bpf $@
 

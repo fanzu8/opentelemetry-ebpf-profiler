@@ -4,7 +4,7 @@
 #include "kernel.h"
 
 // with_debug_output is declared in native_stack_trace.ebpf.c
-extern u32 with_debug_output;
+extern volatile u32 with_debug_output;
 
 // UNUSED is a macro that marks a parameter or variable as intentionally unused.
 // It prevents compiler warnings about unused variables while keeping them in the code.
@@ -91,7 +91,7 @@ bpf_get_stack(UNUSED void *ctx, UNUSED void *buf, UNUSED u32 size, UNUSED u64 fl
   //   _name: The name of the global variable.
   //   _value: The initial value for the variable.
   #define BPF_RODATA_VAR(_type, _name, _value)                                                     \
-    _type _name __attribute__((section(".rodata.var"), used)) = _value;
+    volatile _type _name __attribute__((section(".rodata.var"), used)) = _value;
 
 // definitions of bpf helper functions we need, as found in
 // https://elixir.bootlin.com/linux/v4.11/source/samples/bpf/bpf_helpers.h
@@ -131,12 +131,7 @@ static long (*bpf_probe_read_kernel)(void *dst, int size, const void *unsafe_ptr
       bpf_trace_printk(____fmt, sizeof(____fmt), ##__VA_ARGS__);                                   \
     })
 
-  #define DEBUG_PRINT(fmt, ...)                                                                    \
-    ({                                                                                             \
-      if (__builtin_expect(with_debug_output, 0)) {                                                \
-        printt(fmt, ##__VA_ARGS__);                                                                \
-      }                                                                                            \
-    })
+  #define DEBUG_PRINT(fmt, ...) do { } while (0)
 
   // Sends `SIGTRAP` to the current task, killing it and capturing a coredump.
   //
@@ -146,26 +141,11 @@ static long (*bpf_probe_read_kernel)(void *dst, int size, const void *unsafe_ptr
   // prefer using the `DEBUG_CAPTURE_COREDUMP_IF_TGID` macro.
   //
   // This macro requires linking against kernel headers >= 5.6.
-  #define DEBUG_CAPTURE_COREDUMP()                                                                 \
-    ({                                                                                             \
-      if (__builtin_expect(with_debug_output, 0)) {                                                \
-        /* We don't define `bpf_send_signal_thread` globally because it requires a      */         \
-        /* rather recent kernel (>= 5.6) and otherwise breaks builds of older versions. */         \
-        long (*bpf_send_signal_thread)(u32 sig) = (void *)BPF_FUNC_send_signal_thread;             \
-        bpf_send_signal_thread(SIGTRAP);                                                           \
-      }                                                                                            \
-    })
+  #define DEBUG_CAPTURE_COREDUMP() do { } while (0)
 
   // Like `DEBUG_CAPTURE_COREDUMP`, but only coredumps if the current task is a member of the
   // given thread group ID ("process").
-  #define DEBUG_CAPTURE_COREDUMP_IF_TGID(tgid)                                                     \
-    ({                                                                                             \
-      if (__builtin_expect(with_debug_output, 0) && bpf_get_current_pid_tgid() >> 32 == (tgid)) {  \
-        printt("coredumping process %d", (tgid));                                                  \
-        long (*bpf_send_signal_thread)(u32 sig) = (void *)BPF_FUNC_send_signal_thread;             \
-        bpf_send_signal_thread(SIGTRAP);                                                           \
-      }                                                                                            \
-    })
+  #define DEBUG_CAPTURE_COREDUMP_IF_TGID(tgid) do { } while (0)
 
   // Definition of SEC as used by the Linux kernel in tools/lib/bpf/bpf_helpers.h for clang
   // compilations.
