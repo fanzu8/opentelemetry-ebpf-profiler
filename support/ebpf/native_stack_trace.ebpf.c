@@ -1,4 +1,5 @@
 #include "bpfdefs.h"
+#include "cg_prefilter.h"
 #include "frametypes.h"
 #include "tracemgmt.h"
 #include "types.h"
@@ -595,10 +596,9 @@ static EBPF_INLINE int unwind_native(struct pt_regs *ctx)
   return -1;
 }
 
-SEC("perf_event/native_tracer_entry")
-int native_tracer_entry(struct bpf_perf_event_data *ctx)
+SEC("perf_event/perf_native_tracer_entry_body")
+int perf_native_tracer_entry_body(struct bpf_perf_event_data *ctx)
 {
-  // Get the PID and TGID register.
   u64 id  = bpf_get_current_pid_tgid();
   u32 pid = id >> 32;
   u32 tid = id & 0xFFFFFFFF;
@@ -609,5 +609,18 @@ int native_tracer_entry(struct bpf_perf_event_data *ctx)
 
   u64 ts = bpf_ktime_get_ns();
   return collect_trace((struct pt_regs *)&ctx->regs, TRACE_SAMPLING, pid, tid, ts, 0);
+}
+
+// native_tracer_entry runs the early kernel prefilter, then tail-calls into
+// native_tracer_entry_body. Keeping them as two separate programs avoids stack
+// and instruction-count pressure in a single program on older kernels.
+SEC("perf_event/native_tracer_entry")
+int native_tracer_entry(struct bpf_perf_event_data *ctx)
+{
+  if (!cg_prefilter_allow()) {
+    return 0;
+  }
+  bpf_tail_call(ctx, &perf_progs, PROG_NATIVE_TRACER_ENTRY_BODY);
+  return 0;
 }
 MULTI_USE_FUNC(unwind_native)

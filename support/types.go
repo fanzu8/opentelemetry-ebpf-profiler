@@ -45,6 +45,9 @@ const (
 	ProgUnwindDotnet10 = 0x9
 	ProgGoLabels       = 0xa
 	ProgUnwindBEAM     = 0xb
+	// ProgNativeTracerEntryBody holds the main CPU sampling entry program, chained
+	// via tail call after the kernel-side prefilter entry program.
+	ProgNativeTracerEntryBody = 0xc
 )
 
 const (

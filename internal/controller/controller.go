@@ -113,6 +113,7 @@ func (c *Controller) Start(ctx context.Context) error {
 		LoadProbe:              c.config.LoadProbe,
 		ExecutableReporter:     c.config.ExecutableReporter,
 		PIDFilter:              c.config.PIDFilter,
+		CGPrefilter:            c.config.CGPrefilter,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to load eBPF tracer: %w", err)

@@ -10,6 +10,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/collector/config"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
+	"go.opentelemetry.io/ebpf-profiler/tracer"
 )
 
 type Config struct {
@@ -27,6 +28,8 @@ type Config struct {
 	// target processes (used by single-command ad-hoc captures).
 	PIDFilter       func(pid, tid libpf.PID) bool
 	InitialSyncPIDs []libpf.PIDTID
+	// CGPrefilter enables the kernel-side cgroup/container-ID prefilter.
+	CGPrefilter *tracer.CGPrefilterConfig
 
 	// If ReporterFactory is set, it will be used to create a Reporter and set it as the Reporter field.
 	// Either ReporterFactory or Reporter must be set. If both are set, ReporterFactory will be used.

@@ -131,7 +131,11 @@ func (top *topTableModel) sortRows() {
 }
 
 func (m *Model) topTableHeight() int {
-	return max(m.height-headerLines, 0)
+	extra := 0
+	if m.TLActive() {
+		extra = tlBarLines
+	}
+	return max(m.height-headerLines-extra, 0)
 }
 
 func (m *Model) renderTopTable() string {

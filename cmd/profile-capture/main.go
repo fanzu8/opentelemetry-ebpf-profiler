@@ -35,6 +35,8 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 )
 
+type tuiTimelineSample = profiletui.TimelineSample
+
 type rawEvent struct {
 	Timestamp   uint64   `json:"timestamp_unix_nano"`
 	PID         int      `json:"pid"`
@@ -89,6 +91,12 @@ type captureReporter struct {
 	sym          *nativeSymbolizer
 	counts       map[string]int64
 	total        int64
+	tlStacks     []string
+	tlStackIDs   map[string]uint32
+	tlSamples    []tuiTimelineSample
+	tlFirst      bool
+	tlMinTS      uint64
+	tlMaxTS      uint64
 	lastWrite    time.Time
 	cacheMu      sync.Mutex
 	cgroupCache  map[int]cgroupCacheEntry
@@ -106,6 +114,8 @@ func newCaptureReporter(pidSet map[int]bool, comms []string, cgroup string, cont
 		counts:       make(map[string]int64),
 		cgroupCache:  make(map[int]cgroupCacheEntry),
 		sym:          newNativeSymbolizer(),
+		tlStackIDs:   make(map[string]uint32),
+		tlFirst:      true,
 	}
 	if rawPath != "" {
 		f, err := os.OpenFile(rawPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
@@ -290,6 +300,7 @@ func (r *captureReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.Tra
 	r.mu.Lock()
 	r.counts[key]++
 	r.total++
+	r.recordTimelineSample(key, uint64(meta.Timestamp), meta.CPU)
 	if r.rawFile != nil {
 		var fAddrs []string
 		for j := len(trace.Frames) - 1; j >= 0; j-- {
@@ -357,7 +368,65 @@ func (r *captureReporter) Flush() {
 	if err := os.Rename(tmp, r.output); err != nil {
 		log.Printf("rename output: %v", err)
 	}
+	r.flushTimeline()
 	r.lastWrite = time.Now()
+}
+
+func (r *captureReporter) recordTimelineSample(key string, ts uint64, cpu int) {
+	if r.output == "" || ts == 0 {
+		return
+	}
+	if r.tlFirst || ts < r.tlMinTS {
+		r.tlMinTS = ts
+	}
+	if r.tlFirst || ts > r.tlMaxTS {
+		r.tlMaxTS = ts
+	}
+	r.tlFirst = false
+	id, ok := r.tlStackIDs[key]
+	if !ok {
+		id = uint32(len(r.tlStacks))
+		r.tlStackIDs[key] = id
+		r.tlStacks = append(r.tlStacks, key)
+	}
+	r.tlSamples = append(r.tlSamples, profiletui.TimelineSample{
+		Off:     int64(ts) - int64(r.tlMinTS),
+		CPU:     int32(cpu),
+		StackID: id,
+	})
+}
+
+func (r *captureReporter) flushTimeline() {
+	r.mu.Lock()
+	if r.tlMinTS == 0 || len(r.tlSamples) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	// Rebase Off values relative to the current minimum timestamp so early
+	// samples are also within [T0, T1].
+	samples := make([]profiletui.TimelineSample, len(r.tlSamples))
+	copy(samples, r.tlSamples)
+	minOff := samples[0].Off
+	for i := range samples {
+		if samples[i].Off < minOff {
+			minOff = samples[i].Off
+		}
+	}
+	if minOff != 0 {
+		for i := range samples {
+			samples[i].Off -= minOff
+		}
+	}
+	tl := &profiletui.Timeline{
+		T0:      int64(r.tlMinTS) + minOff,
+		T1:      int64(r.tlMaxTS),
+		Stacks:  append([]string(nil), r.tlStacks...),
+		Samples: samples,
+	}
+	r.mu.Unlock()
+	if err := profiletui.WriteTimeline(r.output+".tl", tl); err != nil {
+		log.Printf("write timeline: %v", err)
+	}
 }
 
 func (r *captureReporter) Total() int64 {
@@ -440,6 +509,8 @@ Examples:
   ./profile-capture --process php --output php.collapsed
   ./profile-capture --t-comm 'php*' --process php --output php.collapsed
   ./profile-capture --tui php.collapsed
+  ./profile-capture --svg php.svg php.collapsed
+  ./profile-capture --svg php.svg php.collapsed --color-scheme grafana
 
 Filters:
   --pid, -p <LIST>             PID/TID list (comma-separated)
@@ -459,6 +530,22 @@ Run / Output:
 
 View:
   --tui, -T <FILE.collapsed>   open a saved .collapsed file in interactive TUI viewer
+  --svg <OUT.svg> <FILE>       export an interactive SVG flamegraph (with timeline when .tl exists)
+  --color-scheme <NAME>        flamegraph colors for --tui / --svg: fire (default, classic warm)
+                               or grafana (Grafana package-based palette)
+
+  TUI timeline keys (active when companion <file>.tl exists alongside .collapsed):
+    1/2/3        set move step size: coarse (~T/50) / standard (~T/200) / fine (10ms)
+    tab          switch adjusting left/right time edge
+    ,/.          move selected time edge left/right
+    </>          shift whole time window left/right
+    +/-          widen / narrow time window
+    c            cycle CPU filter (all CPUs -> CPU0 -> CPU1 ...)
+    0            reset time selection and CPU filter to full capture
+
+  Timeline data: each capture writes <output>.tl next to --output. It records
+  per-sample timestamps and CPU ids; both TUI and --svg use it when present.
+  Plain .collapsed files without .tl still open as static flamegraphs.
 
   TUI shortcuts:
     v            switch view: flamegraph -> all frames -> Top functions
@@ -483,6 +570,8 @@ View:
 		containerIDs  stringList
 		process       string
 		tuiFile       string
+		svgOut        string
+		colorScheme   string
 		duration      = 60 * time.Second
 		output        string
 		raw           string
@@ -504,6 +593,8 @@ View:
 	flag.StringVar(&process, "process", "", "filter by process name/comm/executable substring")
 	flag.StringVar(&tuiFile, "tui", "", "open a .collapsed file in TUI viewer")
 	flag.StringVar(&tuiFile, "T", "", "alias for --tui")
+	flag.StringVar(&svgOut, "svg", "", "export interactive SVG flamegraph to file (pass .collapsed as argument)")
+	flag.StringVar(&colorScheme, "color-scheme", "fire", "flamegraph color scheme: fire (default) or grafana (used with --tui / --svg)")
 
 	// Run
 	flag.Var(durationValue{&duration}, "duration", "capture duration")
@@ -519,14 +610,33 @@ View:
 	// Other
 	flag.BoolVar(&verbose, "verbose", false, "enable debug logging")
 	flag.BoolVar(&verbose, "v", false, "alias for --verbose")
-	flag.Parse()
+
+	// Allow flags to appear after the positional input file (Go's stdlib
+	// flag.Parse otherwise stops at the first non-flag argument).
+	flag.CommandLine.Parse(reorderFlagsFirst(os.Args[1:]))
+
+	if svgOut != "" {
+		inFile := flag.Arg(0)
+		if inFile == "" {
+			log.Fatalf("--svg requires the input .collapsed file as an argument, e.g. --svg out.svg foo.collapsed")
+		}
+		cs := profiletui.ParseColorScheme(colorScheme)
+		if err := profiletui.ExportSVGWithScheme(inFile, svgOut, cs); err != nil {
+			log.Fatalf("export SVG failed: %v", err)
+		}
+		fmt.Printf("wrote %s\n", svgOut)
+		return
+	}
 
 	if tuiFile != "" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		model, err := profiletui.BuildModelFromCollapsed(ctx, tuiFile)
+		model, err := profiletui.BuildModelFromCollapsedWithScheme(ctx, tuiFile, profiletui.ParseColorScheme(colorScheme))
 		if err != nil {
 			log.Fatalf("open TUI for %s: %v", tuiFile, err)
+		}
+		if tl, tlErr := profiletui.ReadTimeline(tuiFile + ".tl"); tlErr == nil {
+			model.AttachTimeline(tl)
 		}
 		if err := profiletui.Run(ctx, model, profiletui.CallerManagedSignals); err != nil {
 			log.Fatalf("TUI exited with error: %v", err)
@@ -585,6 +695,10 @@ View:
 		Reporter: rep,
 	}
 	hasFilter := len(pidSet) > 0 || len(comms) > 0 || cgroup != "" || len(containerIDList) > 0 || process != ""
+	if cgroup != "" || len(containerIDList) > 0 {
+		cfg.CGPrefilter = ptr(tracer.BuildCGPrefilterConfig(cgroup, containerIDList))
+		log.Printf("kernel cgroup prefilter enabled: cgroup=%q containers=%d flags=%d", cgroup, len(containerIDList), cfg.CGPrefilter.Flags)
+	}
 	if hasFilter {
 		cfg.PIDFilter = func(pid, tid libpf.PID) bool {
 			p, t := int(pid), int(tid)
@@ -653,3 +767,33 @@ View:
 	lost, readErr := ctlr.TraceEventStats()
 	log.Printf("capture finished: samples=%d lost_samples=%d read_errors=%d output=%s", rep.Total(), lost, readErr, output)
 }
+
+// reorderFlagsFirst moves flags (and their values) ahead of positional arguments
+// so a positional input file can precede trailing flags like --color-scheme.
+func reorderFlagsFirst(args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") && a != "-" && a != "--" {
+			flags = append(flags, a)
+			name := strings.TrimLeft(strings.SplitN(a, "=", 2)[0], "-")
+			if !strings.Contains(a, "=") {
+				if f := flag.Lookup(name); f != nil {
+					isBool := false
+					if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok {
+						isBool = bf.IsBoolFlag()
+					}
+					if !isBool && i+1 < len(args) {
+						flags = append(flags, args[i+1])
+						i++
+					}
+				}
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
+}
+
+func ptr[T any](v T) *T { return &v }

@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -192,6 +193,9 @@ type Config struct {
 	// processes outside the target set before they enter the synchronization
 	// queue. This avoids unrelated processes starving target PIDs on busy hosts.
 	PIDFilter func(pid, tid libpf.PID) bool
+	// CGPrefilter configures the kernel-side cgroup/container-ID prefilter map.
+	// When nil or Flags==0, the prefilter is disabled (fail-open).
+	CGPrefilter *CGPrefilterConfig
 }
 
 // hookPoint specifies the group and name of the hooked point in the kernel.
@@ -357,6 +361,34 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config) (
 		return nil, nil, nil, fmt.Errorf("failed to set RODATA variables: %v", err)
 	}
 
+	if cfg.CGPrefilter != nil && cfg.CGPrefilter.Flags != 0 {
+		if mspec, ok := coll.Maps["cg_prefilter_cfg"]; ok {
+			var key uint32
+			type cgLiteralWire struct {
+				Value uint64
+				Mask  uint64
+				Len   uint32
+				Pad   uint32
+			}
+			type cgCfgWire struct {
+				Flags uint32
+				Pad   uint32
+				CG    cgLiteralWire
+				Cont  cgLiteralWire
+			}
+			w := cgCfgWire{Flags: cfg.CGPrefilter.Flags}
+			w.CG = cgLiteralWire{cfg.CGPrefilter.CG.Value, cfg.CGPrefilter.CG.Mask, cfg.CGPrefilter.CG.Len, 0}
+			w.Cont = cgLiteralWire{cfg.CGPrefilter.Cont[0].Value, cfg.CGPrefilter.Cont[0].Mask, cfg.CGPrefilter.Cont[0].Len, 0}
+			var valBuf bytes.Buffer
+			if err := binary.Write(&valBuf, binary.LittleEndian, w); err == nil {
+				// Use raw fixed-size byte slice padded to map ValueSize so debug tail fields don't matter.
+				raw := make([]byte, mspec.ValueSize)
+				copy(raw, valBuf.Bytes())
+				mspec.Contents = []cebpf.MapKV{{Key: &key, Value: raw}}
+			}
+		}
+	}
+
 	ebpfMaps = make(map[string]*cebpf.Map)
 	ebpfProgs = make(map[string]*cebpf.Program)
 
@@ -461,8 +493,9 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config) (
 		},
 	}
 
+	cgPreOn := cfg.CGPrefilter != nil && cfg.CGPrefilter.Flags != 0
 	if err = loadPerfUnwinders(coll, ebpfProgs, ebpfMaps["perf_progs"], tailCallProgs,
-		cfg.BPFVerifierLogLevel); err != nil {
+		cfg.BPFVerifierLogLevel, cgPreOn); err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to load perf eBPF programs: %v", err)
 	}
 
@@ -709,7 +742,7 @@ func schedTimesSize(threshold uint32) uint32 {
 // loadPerfUnwinders loads all perf eBPF Programs and their tail call targets.
 func loadPerfUnwinders(coll *cebpf.CollectionSpec, ebpfProgs map[string]*cebpf.Program,
 	tailcallMap *cebpf.Map, tailCallProgs []progLoaderHelper,
-	bpfVerifierLogLevel uint32,
+	bpfVerifierLogLevel uint32, cgPrefilterEnabled bool,
 ) error {
 	programOptions := cebpf.ProgramOptions{
 		LogLevel: cebpf.LogLevel(bpfVerifierLogLevel),
@@ -724,12 +757,38 @@ func loadPerfUnwinders(coll *cebpf.CollectionSpec, ebpfProgs map[string]*cebpf.P
 			name:             schedProcessFree,
 			noTailCallTarget: true,
 			enable:           true,
-		},
-		progLoaderHelper{
+		})
+
+	if _, hasBody := coll.Programs["perf_native_tracer_entry_body"]; hasBody {
+		// Low-kernel / prefilter-capable blob: entry_body does the sampling and is
+		// always loaded as a tail-call target. The entry program either runs the
+		// prefilter or is bypassed by attaching directly to perf_native_tracer_entry_body.
+		progs = append(progs, progLoaderHelper{
+			name:             "native_tracer_entry_body",
+			progID:           uint32(support.ProgNativeTracerEntryBody),
+			noTailCallTarget: false,
+			enable:           true,
+		})
+
+		if cgPrefilterEnabled {
+			// Only attach the prefilter wrapper when cgroup/container prefiltering is
+			// requested; keep zero overhead for captures without cgroup filters.
+			progSpec, ok := coll.Programs["native_tracer_entry"]
+			if ok {
+				if err := loadProgram(ebpfProgs, tailcallMap, 0, progSpec,
+					programOptions, true); err != nil {
+					log.Warnf("Kernel cgroup prefilter unavailable (%v), falling back to userspace-only filtering", err)
+				}
+			}
+		}
+	} else {
+		// Legacy blob without split entry body (e.g. arm64): load native_tracer_entry directly.
+		progs = append(progs, progLoaderHelper{
 			name:             "native_tracer_entry",
 			noTailCallTarget: true,
 			enable:           true,
 		})
+	}
 
 	for _, unwindProg := range progs {
 		if !unwindProg.enable {
@@ -1228,7 +1287,12 @@ func terminatePerfEvents(events []*perf.Event) {
 func (t *Tracer) AttachTracer() error {
 	tracerProg, ok := t.ebpfProgs["native_tracer_entry"]
 	if !ok {
-		return errors.New("entry program is not available")
+		// No prefilter program loaded (disabled or CO-RE unavailable): attach the
+		// main entry body directly (also registered as tail-call target).
+		tracerProg, ok = t.ebpfProgs["perf_native_tracer_entry_body"]
+		if !ok {
+			return errors.New("entry program is not available")
+		}
 	}
 
 	perfAttribute := new(perf.Attr)

@@ -54,6 +54,10 @@ func ParseCollapsed(path string) (entries map[string]int64, totalLines int, err 
 // label added by profile-capture) is kept as the root frame so services can be
 // compared; pass groupByService=false to view stacks as they are in the file.
 func BuildModelFromCollapsed(ctx context.Context, path string) (*Model, error) {
+	return BuildModelFromCollapsedWithScheme(ctx, path, ColorSchemeFire)
+}
+
+func BuildModelFromCollapsedWithScheme(ctx context.Context, path string, scheme ColorScheme) (*Model, error) {
 	entries, lines, err := ParseCollapsed(path)
 	if err != nil {
 		return nil, err
@@ -81,7 +85,11 @@ func BuildModelFromCollapsed(ctx context.Context, path string) (*Model, error) {
 	}
 
 	summary := fmt.Sprintf("  file=%s  stacks=%d  lines=%d", filepathBase(path), len(entries), lines)
-	return tree.BuildProfileModel("samples", summary)
+	m, err := tree.BuildProfileModel("samples", summary)
+	if m != nil {
+		m.colorScheme = scheme
+	}
+	return m, err
 }
 
 func filepathBase(path string) string {

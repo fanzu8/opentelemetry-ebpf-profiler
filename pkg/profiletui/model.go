@@ -18,12 +18,14 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"os"
 	"os/signal"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -134,6 +136,18 @@ type Model struct {
 	summary     string
 	quitting    bool
 	exactSearch bool
+
+	// Timeline state (present only when a companion .tl file was loaded).
+	tl           *Timeline
+	tlBuckets    int
+	tlGear       int // 1=coarse (50 steps), 2=standard (200 steps), 3=fine (800 steps or sample interval)
+	tlLo, tlHi   int
+	tlCPUFilter  int     // -1 = all CPUs
+	tlAnchorLeft bool    // false: adjust right edge by default; true: adjust left edge
+	tlCols       []int64 // per-bucket totals for the histogram
+	baseSummary  string
+	ctx          context.Context
+	colorScheme  ColorScheme
 }
 
 // newModel takes ownership of nodes in preorder.
@@ -183,6 +197,9 @@ func (m *Model) updateKey(key tea.KeyMsg) tea.Cmd {
 		m.focusOn(m.tree.root())
 		return nil
 	}
+	if ok, cmd := m.updateTimelineKey(name); ok {
+		return cmd
+	}
 	if m.navigate(name) {
 		return nil
 	}
@@ -217,6 +234,244 @@ func (m *Model) updateKey(key tea.KeyMsg) tea.Cmd {
 		m.nextMatch()
 	}
 	return nil
+}
+
+// AttachTimeline enables the interactive timeline bar on this viewer model.
+func (m *Model) AttachTimeline(tl *Timeline) {
+	if tl == nil || len(tl.Samples) == 0 {
+		return
+	}
+	m.ctx = context.Background()
+	m.tl = tl
+	m.tlCPUFilter = -1
+	m.tlGear = 2
+	m.tlBuckets = 800
+	m.tlLo, m.tlHi = 0, m.tlBuckets-1
+	m.tlCols = tl.BucketTotals(m.tlBuckets)
+	m.baseSummary = m.summary
+	m.applyTimelineWindow()
+}
+
+// SetColorScheme sets the flamegraph color scheme (fire or grafana).
+func (m *Model) SetColorScheme(cs ColorScheme) {
+	m.colorScheme = cs
+}
+
+// TLActive reports whether a timeline is attached.
+func (m *Model) TLActive() bool { return m.tl != nil && len(m.tl.Samples) > 0 }
+
+func (m *Model) tlWindowNanoseconds() (int64, int64) {
+	if !m.TLActive() {
+		return 0, 0
+	}
+	span := m.tl.span()
+	n0 := m.tl.T0 + span*int64(m.tlLo)/int64(m.tlBuckets)
+	n1 := m.tl.T0 + span*int64(m.tlHi+1)/int64(m.tlBuckets)
+	return n0, n1
+}
+
+func (m *Model) applyTimelineWindow() {
+	if !m.TLActive() {
+		return
+	}
+	m.tlLo = max(0, min(m.tlLo, m.tlBuckets-1))
+	m.tlHi = max(m.tlLo, min(m.tlHi, m.tlBuckets-1))
+
+	var cpus map[int]bool
+	if m.tlCPUFilter >= 0 {
+		cpus = map[int]bool{m.tlCPUFilter: true}
+	}
+	entries := m.tl.WindowEntries(m.tlLo, m.tlHi, m.tlBuckets, cpus)
+	if len(entries) == 0 {
+		// Keep the previous tree when a selected window happens to have zero samples.
+		m.summary = fmt.Sprintf("  window=EMPTY (no samples in selected range)")
+		return
+	}
+
+	tree := NewStackTree(context.Background())
+	for stackText, weight := range entries {
+		frames := strings.Split(stackText, ";")
+		cleaned := make([]string, 0, len(frames))
+		for _, f := range frames {
+			f = strings.TrimSpace(f)
+			if f != "" {
+				cleaned = append(cleaned, f)
+			}
+		}
+		if len(cleaned) > 0 {
+			_ = tree.Add(cleaned, weight)
+		}
+	}
+	newM, err := tree.BuildProfileModel("samples", m.baseSummary)
+	if err != nil || newM == nil {
+		return
+	}
+	// Preserve view mode, search and zoom-by-label across window updates.
+	curView := m.view
+	lastSearch, exact := m.lastSearch, m.exactSearch
+	ttSortTotal := false
+	if m.topTable != nil {
+		ttSortTotal = m.topTable.sortByTotal
+	}
+
+	m.tree = newM.tree
+	m.topTable = newM.topTable
+	newM.colorScheme = m.colorScheme
+	if m.topTable != nil {
+		m.topTable.sortByTotal = ttSortTotal
+		m.topTable.sortRows()
+	}
+	m.view = curView
+	m.lastSearch = lastSearch
+	m.exactSearch = exact
+	m.focusOn(m.tree.root())
+	if m.lastSearch != "" {
+		m.selectFirstMatch()
+	}
+
+	n0, n1 := m.tlWindowNanoseconds()
+	tStart := time.Unix(0, n0).Format("15:04:05.000")
+	tEnd := time.Unix(0, n1).Format("15:04:05.000")
+	var total int64
+	for _, v := range entries {
+		total += v
+	}
+	cpuStr := "all CPUs"
+	if m.tlCPUFilter >= 0 {
+		cpuStr = fmt.Sprintf("CPU %d", m.tlCPUFilter)
+	}
+	m.summary = fmt.Sprintf("  %s..%s (%.2fs) %s  samples=%d", tStart, tEnd, float64(n1-n0)/1e9, cpuStr, total)
+}
+
+func (m *Model) updateTimelineKey(name string) (bool, tea.Cmd) {
+	if !m.TLActive() {
+		return false, nil
+	}
+	switch name {
+	case "1", "2", "3":
+		gear := int(name[0] - '0')
+		m.setTLGear(gear)
+		return true, nil
+	case "0":
+		m.tlLo, m.tlHi = 0, m.tlBuckets-1
+		m.tlCPUFilter = -1
+		m.applyTimelineWindow()
+		return true, nil
+	case "tab":
+		m.tlAnchorLeft = !m.tlAnchorLeft
+		return true, nil
+	case ",":
+		m.moveTLEdge(-1)
+	case ".":
+		m.moveTLEdge(1)
+	case "<":
+		m.shiftTL(-1)
+	case ">":
+		m.shiftTL(1)
+	case "+", "=":
+		st := m.tlStepBuckets()
+		m.tlLo = max(0, m.tlLo-st)
+		m.tlHi = min(m.tlBuckets-1, m.tlHi+st)
+	case "-":
+		st := m.tlStepBuckets()
+		if m.tlHi-m.tlLo >= st {
+			m.tlLo += st
+			m.tlHi -= st
+		}
+	case "c":
+		if m.tlCPUFilter < 0 {
+			cpus := m.tl.CPUs()
+			if len(cpus) > 0 {
+				m.tlCPUFilter = cpus[0]
+			}
+		} else {
+			cpus := m.tl.CPUs()
+			nextIdx := -1
+			for i, c := range cpus {
+				if c == m.tlCPUFilter {
+					nextIdx = i + 1
+					break
+				}
+			}
+			if nextIdx >= 0 && nextIdx < len(cpus) {
+				m.tlCPUFilter = cpus[nextIdx]
+			} else {
+				m.tlCPUFilter = -1
+			}
+		}
+		m.applyTimelineWindow()
+		return true, nil
+	default:
+		return false, nil
+	}
+	m.applyTimelineWindow()
+	return true, nil
+}
+
+func (m *Model) tlStepBuckets() int {
+	switch m.tlGear {
+	case 1:
+		// Coarse: total span / 50 (16 buckets out of 800)
+		st := m.tlBuckets / 50
+		if st < 1 {
+			st = 1
+		}
+		return st
+	case 3:
+		// Fine: 10ms window in buckets (minimum 1 bucket)
+		stepNs := int64(10 * 1000 * 1000)
+		st := int(int64(m.tlBuckets) * stepNs / m.tl.span())
+		if st < 1 {
+			st = 1
+		}
+		return st
+	default:
+		// Standard: span / 200 (4 buckets out of 800)
+		st := m.tlBuckets / 200
+		if st < 1 {
+			st = 1
+		}
+		return st
+	}
+}
+
+func (m *Model) setTLGear(gear int) {
+	if gear < 1 || gear > 3 {
+		return
+	}
+	m.tlGear = gear
+	// tlBuckets stays fixed at 800 so the time selection window never jumps.
+	// Refresh histogram cache for the fixed bucket count.
+	if m.tl != nil {
+		m.tlCols = m.tl.BucketTotals(m.tlBuckets)
+		m.applyTimelineWindow()
+	}
+}
+
+func (m *Model) moveTLEdge(delta int) {
+	step := m.tlStepBuckets() * delta
+	if m.tlAnchorLeft {
+		m.tlLo = max(0, min(m.tlHi, m.tlLo+step))
+	} else {
+		m.tlHi = max(m.tlLo, min(m.tlBuckets-1, m.tlHi+step))
+	}
+}
+
+func (m *Model) shiftTL(delta int) {
+	step := m.tlStepBuckets() * delta
+	width := m.tlHi - m.tlLo
+	nlo := m.tlLo + step
+	if nlo < 0 {
+		nlo = 0
+	}
+	if nlo+width >= m.tlBuckets {
+		nlo = m.tlBuckets - 1 - width
+	}
+	if nlo < 0 {
+		nlo = 0
+	}
+	m.tlLo = nlo
+	m.tlHi = nlo + width
 }
 
 func (m *Model) cycleView() {

@@ -28,10 +28,15 @@ import (
 const (
 	headerLines = 4
 	footerLines = 6
+	tlBarLines  = 4
 )
 
 func (m *Model) viewportHeight() int {
-	return max(m.height-headerLines-footerLines, 0)
+	extra := 0
+	if m.TLActive() {
+		extra = tlBarLines
+	}
+	return max(m.height-headerLines-footerLines-extra, 0)
 }
 
 func (m *Model) safeWidth() int {
@@ -40,7 +45,14 @@ func (m *Model) safeWidth() int {
 
 func (m Model) View() string { //nolint:gocritic // Update returns Model values to Bubble Tea.
 	if m.view == viewTopTable {
-		return m.clipToViewport(m.renderTopTable())
+		tv := m.renderTopTable()
+		if m.TLActive() {
+			lines := strings.SplitN(tv, "\n", 4)
+			if len(lines) == 4 {
+				tv = lines[0] + "\n" + lines[1] + "\n" + m.renderTimelineBars() + lines[2] + "\n" + lines[3]
+			}
+		}
+		return m.clipToViewport(tv)
 	}
 	focus := m.visible.root()
 	if focus == nil {
@@ -75,6 +87,9 @@ func (m Model) View() string { //nolint:gocritic // Update returns Model values 
 		out.WriteString("search: none\n")
 	}
 	out.WriteString(strings.Repeat("-", m.safeWidth()) + "\n")
+	if m.TLActive() {
+		out.WriteString(m.renderTimelineBars())
+	}
 
 	out.WriteString(content)
 
@@ -208,20 +223,23 @@ func padLabel(name string, width int) string {
 
 func (m *Model) renderBlock(node *Node, width int, selected bool) string {
 	label := terminalText(node.Label)
-	var hash uint32
-	for _, char := range label {
-		hash = hash*31 + uint32(char)
-	}
-	style := lipgloss.NewStyle().
-		Background(lipgloss.Color(fmt.Sprint(166 + hash%12))).
-		Foreground(lipgloss.Color("0"))
-	if m.matches[node] {
-		style = style.Background(lipgloss.Color("226"))
+	hexCol := barHexColor(m.colorScheme, node.Label)
+	bg := nearestANSI256(hexCol)
+	fg := lipgloss.Color("0")
+	// Grafana behavior: when searching, non-matching bars are muted grey; ancestors above focus are muted.
+	if m.lastSearch != "" && len(m.matches) > 0 {
+		focus := m.visible.root()
+		if !m.nodeOrDescendantInMatches(node, focus) {
+			bg = lipgloss.Color("250") // muted neutral grey like Grafana background.secondary
+			fg = lipgloss.Color("235")
+		}
 	}
 	if selected {
 		label = ">" + label
-		style = style.Background(lipgloss.Color("33")).Foreground(lipgloss.Color("15"))
+		bg = lipgloss.Color("31")
+		fg = lipgloss.Color("15")
 	}
+	style := lipgloss.NewStyle().Background(bg).Foreground(fg)
 	tail := ""
 	if width > 3 {
 		tail = "..."
@@ -274,4 +292,74 @@ func nodePath(node *Node) string {
 func terminalText(value string) string {
 	quoted := strconv.Quote(value)
 	return strings.ReplaceAll(quoted[1:len(quoted)-1], `\"`, `"`)
+}
+
+// nodeOrDescendantInMatches reports whether node itself or any child within the
+// visible list matches the current search (keeps matching subtrees colored).
+func (m *Model) nodeOrDescendantInMatches(node *Node, _ *Node) bool {
+	if m.matches[node] {
+		return true
+	}
+	seenSelf := false
+	nodeLevel := node.Level
+	for _, n := range m.visible {
+		if n == node {
+			seenSelf = true
+			continue
+		}
+		if !seenSelf {
+			continue
+		}
+		if n.Level <= nodeLevel {
+			break
+		}
+		if m.matches[n] {
+			return true
+		}
+	}
+	return false
+}
+
+// nearestANSI256 maps a hex color to the closest xterm 256-color cube / grayscale entry.
+func nearestANSI256(hex string) lipgloss.Color {
+	if len(hex) != 7 || hex[0] != '#' {
+		return lipgloss.Color("220")
+	}
+	r := hexByte(hex[1:3])
+	g := hexByte(hex[3:5])
+	b := hexByte(hex[5:7])
+	bestIdx := 16
+	bestDist := 1 << 30
+	cubeVals := [6]int{0, 95, 135, 175, 215, 255}
+	// 6x6x6 color cube
+	for ri := 0; ri < 6; ri++ {
+		for gi := 0; gi < 6; gi++ {
+			for bi := 0; bi < 6; bi++ {
+				dr := r - cubeVals[ri]
+				dg := g - cubeVals[gi]
+				db := b - cubeVals[bi]
+				d := dr*dr*30/100 + dg*dg*59/100 + db*db*11/100
+				if d < bestDist {
+					bestDist = d
+					bestIdx = 16 + 36*ri + 6*gi + bi
+				}
+			}
+		}
+	}
+	// grayscale ramp 232..255
+	for i := 0; i < 24; i++ {
+		v := 8 + i*10
+		dr, dg, db := r-v, g-v, b-v
+		d := (dr*dr + dg*dg + db*db) * 33 / 100
+		if d < bestDist {
+			bestDist = d
+			bestIdx = 232 + i
+		}
+	}
+	return lipgloss.Color(fmt.Sprint(bestIdx))
+}
+
+func hexByte(s string) int {
+	v, _ := strconv.ParseUint(s, 16, 8)
+	return int(v)
 }
