@@ -95,12 +95,45 @@ func (m *Model) renderHeader() []string {
 	if fname == "" {
 		fname = m.txt("(未命名)", "(unnamed)")
 	}
-	return []string{
+	out := []string{
 		ansi.Truncate(filePrefix+fname, w, "..."),
 		line2,
 		ansi.Truncate(pathPrefix+pathBody, w, "..."),
-		strings.Repeat("-", w),
 	}
+	if m.searching || m.lastSearch != "" {
+		out = append(out, ansi.Truncate(m.searchStatusLine(), w, "..."))
+	}
+	out = append(out, strings.Repeat("-", w))
+	return out
+}
+
+// searchStatusLine shows the live search query, match count, current match position,
+// and how to navigate matches or clear the search. Kept on its own header line so it
+// is never pushed off-screen by narrow terminal widths.
+func (m *Model) searchStatusLine() string {
+	cursorPos := 0
+	totalMatches := 0
+	for i, n := range m.visible {
+		if m.matches[n] {
+			totalMatches++
+			if i == m.cursor {
+				cursorPos = totalMatches
+			}
+		}
+	}
+	if m.searching {
+		if m.isEN() {
+			if strings.TrimSpace(m.query) == "" {
+				return "Search(/): " + m.query + "_  (type to filter; enter=apply, esc=cancel)"
+			}
+			return fmt.Sprintf("Search(/): %s_  matches=%d (cur=%d); enter=apply, esc=cancel", m.query, totalMatches, cursorPos)
+		}
+		return fmt.Sprintf("搜索(/): %s_  匹配=%d (当前=%d); 回车=确认, esc=取消", m.query, totalMatches, cursorPos)
+	}
+	if m.isEN() {
+		return fmt.Sprintf("Search: %s; matches=%d (cur=%d); n/N=next/prev, esc=clear", m.lastSearch, totalMatches, cursorPos)
+	}
+	return fmt.Sprintf("搜索: %s; 匹配=%d (当前=%d); n/N=下一个/上一个, esc=清除", m.lastSearch, totalMatches, cursorPos)
 }
 
 func (m *Model) topInfoTexts() (selStr, valStr, pathStr string) {
@@ -212,12 +245,12 @@ func (m *Model) keysHint() string {
 	if m.isEN() {
 		toks = []string{
 			"View(v)", "Select(↑↓←→)", "Focus(enter)", "Back(bksp)", "Root(r)",
-			"Search(/)", "CPU(c)", "Reset(0)", "CopyPath(p)", "中文(l)", "Quit(q)",
+			"Search(/)", "Match(n/N)", "CPU(c)", "Reset(0)", "CopyPath(p)", "中文(l)", "Quit(q)",
 		}
 	} else {
 		toks = []string{
 			"视图(v)", "选框(↑↓←→)", "聚焦(enter)", "返回(bksp)", "根(r)",
-			"搜索(/)", "切CPU(c)", "复位(0)", "复制path(p)", "en(l)", "退出(q)",
+			"搜索(/)", "匹配(n/N)", "切CPU(c)", "复位(0)", "复制path(p)", "en(l)", "退出(q)",
 		}
 	}
 	prefix := m.txt("系统: ", "System: ")

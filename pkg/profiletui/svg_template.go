@@ -355,7 +355,8 @@ function pcInit() {
   var resetBtn = document.getElementById("pc-btn-reset");
   if (resetBtn) {
     resetBtn.addEventListener("click", function () {
-      PC.selLo = 0; PC.selHi = PC.meta.nb - 1; PC.zoomNode = 0; PC.selected = 0;
+      PC.selLo = 0; PC.selHi = PC.meta.nb - 1; PC.zoomNode = 0; PC.selected = 0; PC.query = "";
+      if (si) si.value = "";
       for (var j = 0; j < PC.cpuOn.length; j++) pcSetCpu(j, 1);
       pcRender();
     });
@@ -594,15 +595,49 @@ function pcRender() {
   // Search visibility (dim non-matches like Grafana)
   var q = PC.query.toLowerCase();
   var matched = 0;
-  // For search: keep ancestors of matches visible, hide irrelevant branches.
+  // For search: keep matching stacks visible (ancestors + matches + descendants of matches),
+  // and never hide them behind the min-width threshold. Ancestors of matches are lightened;
+  // matches and their callees keep their flame colors.
   var keep = new Uint8Array(M.nf);
+  var hitSub = new Uint8Array(M.nf);
   if (q.length > 0) {
+    var matchedNodes = [];
     for (i = 0; i < M.nf; i++) {
       if (cnt[i] > 0 && PC.names[i].toLowerCase().indexOf(q) >= 0) {
         matched++;
+        matchedNodes.push(i);
+        hitSub[i] = 1;
         var p = i;
         while (p >= 0) { keep[p] = 1; if (p === focus) break; p = PC.parent[p]; }
       }
+    }
+    // Mark descendants of matches in preorder (children have larger preorder indices).
+    if (matchedNodes.length > 0) {
+      var stack = matchedNodes.slice();
+      while (stack.length > 0) {
+        var n0 = stack.pop();
+        var ch = PC.kidsOf[n0] || [];
+        for (var k = 0; k < ch.length; k++) {
+          keep[ch[k]] = 1;
+          hitSub[ch[k]] = 1;
+          stack.push(ch[k]);
+        }
+      }
+    }
+  }
+
+  // Selected node and its subtree also bypass min-width so clicking a narrow frame
+  // immediately reveals all of its callees (same behavior as the TUI).
+  var selKeep = new Uint8Array(M.nf);
+  if (PC.selected > 0 && PC.selected < M.nf && cnt[PC.selected] > 0) {
+    var sp = PC.selected;
+    while (sp >= 0) { selKeep[sp] = 1; if (sp === focus) break; sp = PC.parent[sp]; }
+    var sstack = [PC.selected];
+    while (sstack.length > 0) {
+      var sn = sstack.pop();
+      selKeep[sn] = 1;
+      var sch = PC.kidsOf[sn] || [];
+      for (var sc = 0; sc < sch.length; sc++) sstack.push(sch[sc]);
     }
   }
 
@@ -611,18 +646,22 @@ function pcRender() {
     var idx = parseInt(PC.nodes[i].getAttribute("data-i"), 10);
     var g = PC.nodes[i];
     var c = cnt[idx];
-    if (idx !== focus && (c <= 0 || W0[idx] < minPx)) {
-      g.classList.add("hide");
-      continue;
-    }
+    // Only nodes laid out inside the current focus subtree have W0 > 0.
+    if (idx !== focus && (c <= 0 || W0[idx] <= 0)) { g.classList.add("hide"); continue; }
     if (idx === focus && c <= 0) { g.classList.add("hide"); continue; }
     if (q.length > 0 && !keep[idx]) { g.classList.add("hide"); continue; }
+    // Inside an explicitly zoomed subtree (focus != 0), or for search hits / selected subtree,
+    // show every frame down to the leaves just like the TUI (no min-width hiding).
+    var exempt = (idx === focus) || (focus !== 0) || (q.length > 0 && keep[idx]) || selKeep[idx];
+    if (!exempt && W0[idx] < minPx) { g.classList.add("hide"); continue; }
 
     g.classList.remove("hide");
     if (D0[idx] > maxVisDepth) maxVisDepth = D0[idx];
     var x = M.marginX + X0[idx];
     var y = nodeYTop + D0[idx] * frameH;
-    var bw = Math.max(0.3, Math.min(W0[idx], M.marginX + M.innerW - x));
+    var bw = exempt ? Math.max(1.5, W0[idx]) : Math.max(0.3, W0[idx]);
+    bw = Math.min(bw, M.marginX + M.innerW - x);
+    if (bw < 0.2) bw = 0.2;
     var rect = PC.rects[idx], txt = PC.labels[idx];
     rect.setAttribute("x", x.toFixed(2));
     rect.setAttribute("y", y.toFixed(2));
@@ -643,8 +682,9 @@ function pcRender() {
     // - ancestors of zoomed focus are lightened
     // - non-matches during search are grey
     var baseColor = PC.colorOf[idx] || "#e67e22";
-    if (q.length > 0 && PC.names[idx].toLowerCase().indexOf(q) < 0) {
-      rect.setAttribute("fill", "#d5dbdb");
+    if (q.length > 0 && !hitSub[idx]) {
+      // Ancestor on a matching stack path: lighten so the matched frames stand out.
+      rect.setAttribute("fill", PC.lightenOf[idx] || baseColor);
     } else if (idx !== focus && pcIsAncestorOfFocus(idx, focus)) {
       rect.setAttribute("fill", PC.lightenOf[idx] || baseColor);
     } else {
@@ -679,6 +719,9 @@ function pcRender() {
   var ncpuOn = 0;
   for (i = 0; i < PC.cpuOn.length; i++) ncpuOn += PC.cpuOn[i];
   st += "   |   CPUs: " + ncpuOn + "/" + M.ncpu + " on   |   samples: " + Math.round(grand);
+  if (q.length > 0) {
+    st += "   |   search '" + PC.query + "': " + matched + " matching frames (click Reset to clear)";
+  }
   document.getElementById("pc-status").textContent = st;
 }
 

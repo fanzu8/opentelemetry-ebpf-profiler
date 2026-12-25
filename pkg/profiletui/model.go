@@ -245,7 +245,15 @@ func (m *Model) updateKey(key tea.KeyMsg) tea.Cmd {
 		}
 		m.copyNotice = m.txt("已切换为中文", "Language: English")
 		return nil
-	case "q", "ctrl+c", "esc":
+	case "esc":
+		// Esc clears an active search first; only quits when nothing is being searched.
+		if m.lastSearch != "" || m.query != "" {
+			m.clearSearch()
+			return nil
+		}
+		m.quitting = true
+		return tea.Quit
+	case "q", "ctrl+c":
 		m.quitting = true
 		return tea.Quit
 	case "v":
@@ -290,7 +298,9 @@ func (m *Model) updateKey(key tea.KeyMsg) tea.Cmd {
 		m.searching = true
 		m.query = ""
 	case "n":
-		m.nextMatch()
+		m.nextMatch(1)
+	case "N":
+		m.nextMatch(-1)
 	}
 	return nil
 }
@@ -673,12 +683,17 @@ func (m *Model) updateSearch(key tea.KeyMsg) {
 	case "ctrl+c", "esc":
 		m.searching = false
 		m.query = ""
+		m.clearSearch()
+		return
 	case "enter", "ctrl+j":
 		m.searching = false
 		m.applySearch()
+		return
 	case "backspace":
-		_, size := utf8.DecodeLastRuneInString(m.query)
-		m.query = m.query[:len(m.query)-size]
+		if len(m.query) > 0 {
+			_, size := utf8.DecodeLastRuneInString(m.query)
+			m.query = m.query[:len(m.query)-size]
+		}
 	case "space":
 		m.query += " "
 	default:
@@ -686,6 +701,21 @@ func (m *Model) updateSearch(key tea.KeyMsg) {
 			m.query += string(key.Runes)
 		}
 	}
+	// Live preview while typing so the user immediately sees query, highlight and match count.
+	m.liveSearch()
+}
+
+func (m *Model) clearSearch() {
+	m.query = ""
+	m.lastSearch = ""
+	m.exactSearch = false
+	m.matches = map[*Node]bool{}
+}
+
+func (m *Model) liveSearch() {
+	m.exactSearch = false
+	m.lastSearch = strings.TrimSpace(m.query)
+	m.selectFirstMatch()
 }
 
 func (m *Model) applySearch() {
@@ -725,12 +755,12 @@ func (m *Model) refreshMatches() int {
 	return firstMatch
 }
 
-func (m *Model) nextMatch() {
+func (m *Model) nextMatch(dir int) {
 	if len(m.matches) == 0 || len(m.visible) == 0 {
 		return
 	}
 	for step := 1; step <= len(m.visible); step++ {
-		index := (m.cursor + step) % len(m.visible)
+		index := ((m.cursor+dir*step)%len(m.visible) + len(m.visible)) % len(m.visible)
 		if m.matches[m.visible[index]] {
 			m.cursor = index
 			m.ensureCursorVisible()

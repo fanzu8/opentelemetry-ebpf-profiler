@@ -629,11 +629,12 @@ View:
     enter        zoom/focus selected subtree (in Top view: jump to frames of selected function)
     backspace    zoom out to parent
     r            reset to root view
-    /            search function name (enter to confirm, esc to cancel)
-    n            jump to next search match
+    /            search function name (live filter while typing; enter to confirm, esc to cancel)
+    n / N        jump to next / previous search match
     s            toggle sort by Self / Total (Top view)
     p            copy full path of selected frame to clipboard (OSC 52)
-    q, esc, ctrl+c  quit
+    esc          clear active search; quit only when no search is active
+    q, ctrl+c    quit
 `
 	flag.Usage = func() {
 		fmt.Fprint(flag.CommandLine.Output(), usage)
