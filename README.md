@@ -131,7 +131,7 @@ It supports Linux 4.18+ kernels (low-kernel compatibility branch).
 ./profile-capture -C 'pod6a96cb0b' -o pod.collapsed
 ./profile-capture --t-comm 'php*' --process php -o php.collapsed
 
-# View in terminal TUI (press l to switch 中文/English)
+# View in terminal TUI (English by default; press l to switch to 中文)
 ./profile-capture --tui pid.collapsed
 
 # Export an interactive SVG flamegraph (timeline + CPU filter in the browser)
@@ -141,9 +141,21 @@ It supports Linux 4.18+ kernels (low-kernel compatibility branch).
 ![profile-capture TUI demo](docs/images/profile-capture-tui.gif)
 
 TUI interactions shown above: select frames with arrow/j/k keys (top header shows
-`文件` / `当前选中` / `调用路径`), move and resize the time window (`[` `]` `{` `}`
+`File` / `selected` / `path`), move and resize the time window (`[` `]` `{` `}`
 `+/-`), switch CPU filter (`c`), switch view between flamegraph / all frames /
 Top functions (`v`), toggle 中文/English (`l`), copy full path (`p`), reset (`0`).
+The TUI defaults to English; press `l` to switch to 中文 (`中文(l)` → `en(l)`).
+
+Interactive SVG demo (open the exported `.svg` directly in a browser):
+
+![profile-capture interactive SVG demo](docs/images/profile-capture-svg.gif)
+
+SVG interactions shown above: drag on the timeline to select a time window,
+click / drag-sweep / Ctrl-click CPU cells to toggle or isolate CPUs, click a
+flamegraph frame to zoom in/out, type in the search box to highlight matches
+(non-matches dimmed), and `Reset` to return to the full view. The timeline and
+CPU panel stay pinned to the bottom of the browser viewport.
+
 See `./profile-capture --help` for all options and color schemes
 (`grafana` default, `fire`, `neon`, `pastel`, `mem`, `java`, `red`, `green`,
 `blue`, `aqua`, `yellow`, `purple`, `orange`, `pink`).
