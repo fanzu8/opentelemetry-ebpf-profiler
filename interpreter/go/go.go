@@ -4,11 +4,16 @@
 package golang // import "go.opentelemetry.io/ebpf-profiler/interpreter/go"
 
 import (
+	"debug/elf"
+	"errors"
 	"fmt"
 	"sync/atomic"
 
+	"go.opentelemetry.io/ebpf-profiler/host"
+	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo"
 	"go.opentelemetry.io/ebpf-profiler/remotememory"
@@ -24,6 +29,7 @@ var (
 type goData struct {
 	refs atomic.Int32
 
+	fileID  host.FileID
 	version string
 
 	pclntab *elfunwindinfo.Gopclntab
@@ -45,22 +51,51 @@ func Loader(_ interpreter.EbpfHandler, info *interpreter.LoaderInfo) (
 	if err != nil {
 		return nil, err
 	}
+	if !ef.IsGolang() {
+		return nil, nil
+	}
+	if !isMainExecutable(ef) {
+		// Shared libraries and Go plugins (ET_DYN without PIE flag / PT_INTERP) share
+		// the Go runtime of the main binary; attaching to them separately is wrong.
+		log.Debugf("Skipping non-executable Go ELF %s", info.FileName())
+		return nil, nil
+	}
+
 	goVersion, err := ef.GoVersion()
-	if goVersion == "" || err != nil {
+	if err != nil {
 		return nil, err
 	}
 
 	pclntab, err := elfunwindinfo.NewGopclntab(ef)
-	if pclntab == nil {
+	if err != nil || pclntab == nil {
+		if errors.Is(err, elfunwindinfo.ErrNotGoBinary) {
+			return nil, nil
+		}
 		return nil, err
 	}
 
 	g := &goData{
+		fileID:  info.FileID(),
 		version: goVersion,
 		pclntab: pclntab,
 	}
 	g.refs.Store(1)
 	return g, nil
+}
+
+// isMainExecutable returns true for ET_EXEC binaries and PIE executables
+// (ET_DYN with PT_INTERP), excluding shared libraries and Go plugins (which
+// have ET_DYN and no PT_INTERP).
+func isMainExecutable(ef *pfelf.File) bool {
+	if ef.Type == elf.ET_EXEC {
+		return true
+	}
+	for _, p := range ef.Progs {
+		if p.Type == elf.PT_INTERP {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *goData) unref() {
@@ -103,6 +138,12 @@ func (g *goInstance) Detach(_ interpreter.EbpfHandler, _ libpf.PID) error {
 
 func (g *goInstance) Symbolize(ef libpf.EbpfFrame, frames *libpf.Frames, mapping libpf.FrameMapping) error {
 	if !ef.Type().IsInterpType(libpf.Native) {
+		return interpreter.ErrMismatchInterpreterType
+	}
+	// Only symbolize native frames belonging to this specific Go executable.
+	// Other native frames (libc, kernel-adjacent stubs, other DSOs) belong to other instances
+	// or the native symbolizer, so report ErrMismatchInterpreterType instead of failure metrics.
+	if len(ef) > 1 && host.FileID(ef.Variable(0)) != g.d.fileID {
 		return interpreter.ErrMismatchInterpreterType
 	}
 

@@ -292,7 +292,7 @@ func searchGoPclntab(ef *pfelf.File) ([]byte, error) {
 			// location as the .gopclntab base. Otherwise, continue just search
 			// for next candidate location.
 			hdr := (*pclntabHeader)(unsafe.Pointer(&data[i]))
-			if goMagicToVersion(hdr.magic) != goInvalid {
+			if goMagicToVersion(hdr.magic) != goInvalid && hdr.pad == 0 && hdr.ptrSize == 8 {
 				return data[i:], nil
 			}
 		}
@@ -302,6 +302,7 @@ func searchGoPclntab(ef *pfelf.File) ([]byte, error) {
 }
 
 // extractGoPclntab extracts the .gopclntab data from a given pfelf.File.
+// It returns (nil, nil) when the file has no recognizable Go pclntab (i.e. not a Go binary).
 func extractGoPclntab(ef *pfelf.File) (data []byte, err error) {
 	if ef.InsideCore {
 		// Section tables not available. Use heuristic. Ignore errors as
@@ -312,13 +313,15 @@ func extractGoPclntab(ef *pfelf.File) (data []byte, err error) {
 		if data, err = s.Data(maxBytesGoPclntab); err != nil {
 			return nil, fmt.Errorf("failed to load .gopclntab section: %v", err)
 		}
-	} else if s := ef.Section(".go.buildinfo"); s != nil {
-		// This looks like Go binary. Lookup the runtime.pclntab symbols,
-		// as the .gopclntab section is not available on PIE binaries.
-		// A full symbol table read is needed as these are not dynamic symbols.
-		// Consequently these symbols might be unavailable on a stripped binary.
+	} else if !ef.IsGolang() {
+		// Not a Go binary (and no .gopclntab section): do not search heuristically
+		// to avoid false positives on arbitrary native binaries.
+		return nil, nil
+	} else {
+		// This looks like Go binary (e.g. PIE without .gopclntab section). Lookup the
+		// runtime.pclntab symbols, or fall back to searching read-only segments.
 		var start, end libpf.SymbolValue
-		ef.VisitSymbols(func(sym libpf.Symbol) bool {
+		_ = ef.VisitSymbols(func(sym libpf.Symbol) bool {
 			if sym.Name == "runtime.pclntab" {
 				start = sym.Address
 			} else if sym.Name == "runtime.epclntab" {
@@ -326,16 +329,13 @@ func extractGoPclntab(ef *pfelf.File) (data []byte, err error) {
 			}
 			return start == 0 || end == 0
 		})
-		if start == 0 || end == 0 {
+		if start == 0 || end == 0 || start >= end {
 			// It seems the Go binary was stripped. So we use the heuristic approach
 			// to get the stack deltas.
 			if data, err = searchGoPclntab(ef); err != nil {
 				return nil, fmt.Errorf("failed to search .gopclntab: %v", err)
 			}
 		} else {
-			if start >= end {
-				return nil, fmt.Errorf("invalid .gopclntab symbols: %v-%v", start, end)
-			}
 			data, err = ef.VirtualMemory(int64(start), int(end-start), maxBytesGoPclntab)
 			if err != nil {
 				return nil, fmt.Errorf("failed to load .gopclntab via symbols: %v", err)
@@ -344,6 +344,9 @@ func extractGoPclntab(ef *pfelf.File) (data []byte, err error) {
 	}
 	return data, nil
 }
+
+// ErrNotGoBinary indicates that the ELF does not contain a Go pclntab.
+var ErrNotGoBinary = errors.New("not a Go binary")
 
 // Gopclntab is the API for extracting data from .gopclntab
 type Gopclntab struct {
@@ -396,6 +399,11 @@ func (g *Gopclntab) LookupSymbol(symbol libpf.SymbolName) (*libpf.Symbol, error)
 func NewGopclntab(ef *pfelf.File) (*Gopclntab, error) {
 	data, err := extractGoPclntab(ef)
 	if data == nil {
+		// Never return (nil, nil): callers treat a nil *Gopclntab with nil error
+		// as a valid handle and panic on use.
+		if err == nil {
+			err = ErrNotGoBinary
+		}
 		return nil, err
 	}
 	defer ef.SetDontNeed()
@@ -721,6 +729,9 @@ func parseArm64pclntabFunc(deltas *sdtypes.StackDeltaArray, p pcval, s strategy)
 func (ee *elfExtractor) parseGoPclntab() error {
 	g, err := NewGopclntab(ee.file)
 	if g == nil || err != nil {
+		if errors.Is(err, ErrNotGoBinary) {
+			return nil
+		}
 		return err
 	}
 	defer g.Close()

@@ -756,10 +756,13 @@ func Loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 	minVer := pythonVer(3, 6)
 	maxVer := pythonVer(3, 14)
 	if version < minVer || version > maxVer {
-		return nil, fmt.Errorf("unsupported Python %d.%d (need >= %d.%d and <= %d.%d)",
-			major, minor,
+		// Unsupported interpreter versions (e.g. Python 2.7 on legacy systems) are not
+		// profiler errors: skip the Python unwinder and let native unwinding handle them.
+		log.Debugf("Skipping %s: unsupported Python %d.%d (need >= %d.%d and <= %d.%d)",
+			info.FileName(), major, minor,
 			(minVer>>8)&0xff, minVer&0xff,
 			(maxVer>>8)&0xff, maxVer&0xff)
+		return nil, nil
 	}
 
 	if version >= pythonVer(3, 7) {

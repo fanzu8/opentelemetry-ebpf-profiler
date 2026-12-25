@@ -4,6 +4,7 @@
 package golabels // import "go.opentelemetry.io/ebpf-profiler/interpreter/golabels"
 
 import (
+	"debug/elf"
 	"errors"
 	"fmt"
 	"go/version"
@@ -13,6 +14,7 @@ import (
 
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/remotememory"
 	"go.opentelemetry.io/ebpf-profiler/support"
 )
@@ -50,17 +52,34 @@ func Loader(_ interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interprete
 	if err != nil {
 		return nil, err
 	}
+	if !file.IsGolang() {
+		return nil, nil
+	}
+	// Go labels offsets describe the main binary's runtime.g struct; Go plugins and
+	// shared libraries share the runtime of the main executable and must not override it.
+	if !isMainExecutable(file) {
+		return nil, nil
+	}
+
 	goVersion, err := file.GoVersion()
 	if err != nil {
 		return nil, err
 	}
 	if goVersion == "" {
-		log.Debugf("file %s is not a Go binary", info.FileName())
+		// Cannot determine struct layout offsets without knowing the Go version.
+		log.Debugf("file %s: Go version unknown, skipping Go labels", info.FileName())
+		return nil, nil
+	}
+
+	// Offsets for Go < 1.17 are not known; skip rather than guessing wrong struct offsets.
+	if version.Compare(goVersion, "go1.17") < 0 {
+		log.Debugf("file %s: Go version %s < 1.17 not supported for Go labels", info.FileName(), goVersion)
 		return nil, nil
 	}
 
 	if version.Compare(goVersion, "go1.27") >= 0 {
-		return nil, fmt.Errorf("unsupported Go version %s (need >= 1.13 and <= 1.26)", goVersion)
+		log.Debugf("file %s: Go version %s > 1.26 not supported for Go labels", info.FileName(), goVersion)
+		return nil, nil
 	}
 
 	log.Debugf("file %s detected as go version %s", info.FileName(), goVersion)
@@ -83,4 +102,16 @@ func Loader(_ interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interprete
 		goVersion: goVersion,
 		offsets:   offsets,
 	}, nil
+}
+
+func isMainExecutable(ef *pfelf.File) bool {
+	if ef.Type == elf.ET_EXEC {
+		return true
+	}
+	for _, p := range ef.Progs {
+		if p.Type == elf.PT_INTERP {
+			return true
+		}
+	}
+	return false
 }

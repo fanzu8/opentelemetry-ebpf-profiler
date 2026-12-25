@@ -283,7 +283,6 @@ func buildTimelineSVG(srcPath, outPath string, entries map[string]int64, tl *Tim
 	tbH := 44.0
 	tlLocalY := 4.0 // histogram bars / selection rects y inside #pc-timebar group
 	tlGroupH := 62.0
-	histY := 0.0 // kept in meta for reference; positions inside #pc-timebar are local
 
 	// Histogram bars
 	var histSVG strings.Builder
@@ -331,8 +330,10 @@ func buildTimelineSVG(srcPath, outPath string, entries map[string]int64, tl *Tim
 	cpuCellsSVG, cpuPanelH := buildCPUColumnsSVG(cpuList, noTime)
 	// Static (non-JS) fallback stacks timeline + CPU panel near the bottom of the initial canvas.
 	// In browsers, JS pinCpuPanel() pins both to the bottom of the viewport independently of flamegraph size.
+	// Reserve extra bottom space equal to the dock height so scrolling to the very bottom always
+	// brings the lowest flamegraph row fully above the pinned dock.
 	dockH := tlGroupH + 6.0 + cpuPanelH
-	svgHeight := int(math.Ceil(math.Max(graphBottom+dockH+24.0, 900.0)))
+	svgHeight := int(math.Ceil(math.Max(graphBottom+2*dockH+24.0, 900.0)))
 	cpuPanelY := float64(svgHeight) - cpuPanelH - 8.0
 	tlTop := cpuPanelY - 6.0 - tlGroupH
 	t0ms := tlStart(tl) / 1000000
@@ -360,7 +361,8 @@ func buildTimelineSVG(srcPath, outPath string, entries map[string]int64, tl *Tim
 		"__MARGINX__":       strconv.Itoa(svgMarginX),
 		"__RIGHT_X__":       strconv.Itoa(svgWidth - svgMarginX),
 		"__INNER_W__":       strconv.FormatInt(svgInnerW, 10),
-		"__HIST_Y__":        strconv.FormatInt(int64(histY), 10),
+		"__HIST_Y__":        strconv.FormatInt(int64(tlLocalY), 10),
+		"__TL_BG_H__":       strconv.FormatInt(int64(tlGroupH), 10),
 		"__HIST_H__":        strconv.FormatInt(int64(histH), 10),
 		"__TB_H__":          strconv.FormatInt(int64(tbH), 10),
 		"__TL_Y__":          fmt.Sprintf("%.1f", tlTop),
@@ -376,12 +378,14 @@ func buildTimelineSVG(srcPath, outPath string, entries map[string]int64, tl *Tim
 		"__CPU_CELLS_SVG__": cpuCellsSVG,
 		"__PANEL_H__":       strconv.FormatInt(int64(cpuPanelH), 10),
 		"__NCPU_LABEL__":    strconv.Itoa(len(cpuList)),
-		"__BTN_ALL_X__":     strconv.Itoa(svgWidth - svgMarginX - 144),
-		"__BTN_ALL_TX__":    strconv.Itoa(svgWidth - svgMarginX - 144 + 20),
-		"__BTN_NONE_X__":    strconv.Itoa(svgWidth - svgMarginX - 100),
-		"__BTN_NONE_TX__":   strconv.Itoa(svgWidth - svgMarginX - 100 + 21),
-		"__BTN_INV_X__":     strconv.Itoa(svgWidth - svgMarginX - 54),
-		"__BTN_INV_TX__":    strconv.Itoa(svgWidth - svgMarginX - 54 + 23),
+		"__BTN_FOLD_X__":    strconv.Itoa(svgWidth - svgMarginX - 200),
+		"__BTN_FOLD_TX__":   strconv.Itoa(svgWidth - svgMarginX - 200 + 22),
+		"__BTN_ALL_X__":     strconv.Itoa(svgWidth - svgMarginX - 152),
+		"__BTN_ALL_TX__":    strconv.Itoa(svgWidth - svgMarginX - 152 + 20),
+		"__BTN_NONE_X__":    strconv.Itoa(svgWidth - svgMarginX - 106),
+		"__BTN_NONE_TX__":   strconv.Itoa(svgWidth - svgMarginX - 106 + 21),
+		"__BTN_INV_X__":     strconv.Itoa(svgWidth - svgMarginX - 58),
+		"__BTN_INV_TX__":    strconv.Itoa(svgWidth - svgMarginX - 58 + 24),
 		"__RECTS_SVG__":     rects.String(),
 		"__META_JSON__":     metaJSON,
 		"__NAMES_JSON__":    string(namesJSON),
@@ -532,30 +536,57 @@ func buildCPUColumnsSVG(cpus []int, noTime bool) (string, float64) {
 	if len(cpus) == 0 || (len(cpus) == 1 && cpus[0] == 0 && noTime) {
 		return "", 36.0
 	}
-	rows := 1
-	if len(cpus) > 64 {
-		rows = (len(cpus) + 63) / 64
-		if rows > 4 {
-			rows = 4
+	const (
+		gapX         = 3.0
+		rowPitch     = 17.0
+		maxCellW     = 34.0
+		minCellW     = 14.0
+		comfortCellW = 20.0
+		maxTriedRows = 8
+	)
+	n := len(cpus)
+	// Maximum columns per row so cells never overflow svgInnerW horizontally.
+	maxCols := int(math.Floor((float64(svgInnerW) + gapX) / (minCellW + gapX)))
+	if maxCols < 1 {
+		maxCols = 1
+	}
+
+	perRow := n
+	for r := 1; r <= maxTriedRows; r++ {
+		pr := (n + r - 1) / r
+		if pr > maxCols {
+			pr = maxCols
+		}
+		w := (float64(svgInnerW) - float64(pr-1)*gapX) / float64(pr)
+		if r == 1 || w >= comfortCellW || r == maxTriedRows {
+			perRow = pr
+			break
 		}
 	}
-	perRow := (len(cpus) + rows - 1) / rows
-	cellW := (float64(svgInnerW) - 4) / float64(perRow)
-	if cellW > 34 {
-		cellW = 34
+	if perRow < 1 {
+		perRow = 1
 	}
-	gap := 2.0
-	pitch := cellW + gap
+	rows := (n + perRow - 1) / perRow
+	cellW := (float64(svgInnerW) - float64(perRow-1)*gapX) / float64(perRow)
+	if cellW > maxCellW {
+		cellW = maxCellW
+	}
+	pitch := cellW + gapX
+	fontSize := math.Min(9.0, math.Max(6.0, (cellW-1.5)/1.95))
+	textBaseY := (15.0 + fontSize*0.72) / 2.0
 
 	var sb strings.Builder
 	for i, cpu := range cpus {
 		r := i / perRow
 		c := i % perRow
 		x := float64(svgMarginX) + float64(c)*pitch
-		y := 22.0 + float64(r)*17.0
-		fmt.Fprintf(&sb, `<g class="pc-cpu-cell" data-cpu="%d" style="cursor:pointer"><title>CPU %d (click to toggle, double-click to isolate)</title><rect x="%.1f" y="%.1f" width="%.1f" height="15" rx="2" fill="#5dade2" stroke="#d35400" stroke-width="0.6"/><text x="%.1f" y="%.1f" font-size="9" text-anchor="middle" fill="#fff" pointer-events="none">%d</text></g>`+"\n",
-			cpu, cpu, x, y, cellW, x+cellW/2, y+11, cpu)
+		y := 22.0 + float64(r)*rowPitch
+		fmt.Fprintf(&sb, `<g class="pc-cpu-cell" data-cpu="%d" style="cursor:pointer"><title>CPU %d (click to toggle, double-click to isolate)</title><rect x="%.2f" y="%.1f" width="%.2f" height="15" rx="2" fill="#5dade2" stroke="#d35400" stroke-width="0.6"/>`, cpu, cpu, x, y, cellW)
+		if cellW >= 11 {
+			fmt.Fprintf(&sb, `<text x="%.2f" y="%.1f" font-size="%.1f" text-anchor="middle" fill="#fff" pointer-events="none">%d</text>`, x+cellW/2, y+textBaseY, fontSize, cpu)
+		}
+		sb.WriteString(`</g>` + "\n")
 	}
-	panelH := 22.0 + float64(rows)*17.0 + 4.0
+	panelH := 22.0 + float64(rows)*rowPitch + 4.0
 	return sb.String(), panelH
 }

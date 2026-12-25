@@ -7,6 +7,7 @@ import (
 	"go/version"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -108,4 +109,52 @@ func TestGetGoBuildID(t *testing.T) {
 	require.NoError(t, err)
 	expectedBuildID := strings.TrimRight(string(out), "\n")
 	assert.Equal(t, expectedBuildID, buildID)
+}
+
+func TestGoVersionWithoutBuildInfo(t *testing.T) {
+	// Build a tiny Go binary, then strip its .go.buildinfo section header using objcopy.
+	if testing.Short() {
+		t.Skip("skipping build test in short mode")
+	}
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "main.go")
+	require.NoError(t, os.WriteFile(src, []byte("package main\nfunc main() {}\n"), 0644))
+	bin := filepath.Join(tmpDir, "go-prog")
+	cmd := exec.Command("go", "build", "-o", bin, src)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOCACHE="+filepath.Join(tmpDir, "gocache"))
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	// 1. With .go.buildinfo section removed, GoVersion must fall back to Go build ID or symtab/pclntab,
+	// and never return an error like buildinfo's "not a Go executable".
+	strippedBI := filepath.Join(tmpDir, "stripped-bi")
+	out, err = exec.Command("objcopy", "--remove-section=.go.buildinfo", bin, strippedBI).CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	ef, err := Open(strippedBI)
+	require.NoError(t, err)
+	defer ef.Close()
+
+	ver, err := ef.GoVersion()
+	require.NoError(t, err)
+	assert.True(t, ef.IsGolang())
+	assert.True(t, strings.HasPrefix(ver, "go") || ver == "", "unexpected version %q", ver)
+	if bid, berr := ef.GetGoBuildID(); berr == nil {
+		assert.NotEmpty(t, bid)
+	}
+
+	// 2. Non-Go ELF must return ("", nil) with IsGolang() == false.
+	cBin := filepath.Join(tmpDir, "c-prog")
+	cSrc := filepath.Join(tmpDir, "main.c")
+	require.NoError(t, os.WriteFile(cSrc, []byte("int main(void) { return 0; }\n"), 0644))
+	if out, err := exec.Command("cc", cSrc, "-o", cBin).CombinedOutput(); err == nil {
+		_ = out
+		cef, err := Open(cBin)
+		require.NoError(t, err)
+		defer cef.Close()
+		v, err := cef.GoVersion()
+		require.NoError(t, err)
+		assert.Equal(t, "", v)
+		assert.False(t, cef.IsGolang())
+	}
 }

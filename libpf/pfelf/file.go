@@ -21,8 +21,8 @@ package pfelf // import "go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 
 import (
 	"bytes"
-	"debug/buildinfo"
 	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -58,6 +58,8 @@ var (
 	// ErrNotELF is returned when the file is not an ELF file.
 	ErrNotELF = errors.New("not an ELF file")
 )
+
+var goBuildInfoMagic = []byte("\xff Go buildinf:")
 
 // File represents an open ELF file
 type File struct {
@@ -128,8 +130,11 @@ type File struct {
 	// Whether we have checked for a debuglink
 	debuglinkChecked bool
 
-	// Contains the Go build information if present
-	goBuildInfo *debug.BuildInfo
+	// Cached Go build info fields
+	goBuildInfo      *debug.BuildInfo
+	goBuildInfoTried bool
+	goVersionParsed  string
+	goCgoEnabled     bool
 }
 
 var (
@@ -554,19 +559,28 @@ func (f *File) EHFrame() (*Prog, error) {
 
 // GetGoBuildID returns the Go BuildID if present
 func (f *File) GetGoBuildID() (string, error) {
-	s := f.Section(".note.go.buildid")
-	if s == nil {
-		s = f.Section(".notes")
+	if s := f.Section(".note.go.buildid"); s != nil {
+		if data, err := s.Data(maxBytesSmallSection); err == nil {
+			if bid, err := getGoBuildIDFromNotes(data); err == nil {
+				return bid, nil
+			}
+		}
 	}
-	if s == nil {
-		return "", ErrNoBuildID
+	// Fall back to scanning PT_NOTE segments (works for stripped section headers and coredumps).
+	for i := range f.Progs {
+		p := &f.Progs[i]
+		if p.Type != elf.PT_NOTE || p.Filesz == 0 || p.Filesz > maxBytesSmallSection {
+			continue
+		}
+		b := make([]byte, p.Filesz)
+		if _, err := p.ReadAt(b, 0); err != nil {
+			continue
+		}
+		if bid, err := getGoBuildIDFromNotes(b); err == nil {
+			return bid, nil
+		}
 	}
-	data, err := s.Data(maxBytesSmallSection)
-	if err != nil {
-		return "", err
-	}
-
-	return getGoBuildIDFromNotes(data)
+	return "", ErrNoBuildID
 }
 
 // GetBuildID returns the ELF BuildID if present
@@ -586,39 +600,269 @@ func (f *File) GetBuildID() (string, error) {
 	return getBuildIDFromNotes(data)
 }
 
-// GoVersion returns the Go version if present and empty string otherwise. This will delegate
-// to buildinfo.Read for any binaries where IsGolang is true which will scan the binary with
-// debug/elf. This will incur additional CPU/IO overhead but the libpf.readbufat buffer and
-// OS file buffers should ameliorate most of that.
+// GoVersion returns the Go toolchain version if this ELF is a Go binary, and ""
+// otherwise. Go binaries without a buildinfo blob (e.g. Go < 1.12 or binaries
+// with stripped/obfuscated buildinfo) are looked up via runtime.buildVersion
+// and otherwise return ("", nil) rather than an error.
 func (f *File) GoVersion() (string, error) {
-	if f.goBuildInfo != nil {
-		return f.goBuildInfo.GoVersion, nil
-	}
-	if !f.IsGolang() {
-		return "", nil
-	}
-	bi, err := buildinfo.Read(f.elfReader)
-	if err != nil {
-		return "", err
-	}
-	f.goBuildInfo = bi
-
-	return bi.GoVersion, nil
+	f.parseGoBuildInfo()
+	return f.goVersionParsed, nil
 }
 
+// IsCgoEnabled reports whether the Go binary was built with CGO_ENABLED=1.
 func (f *File) IsCgoEnabled() (bool, error) {
-	_, err := f.GoVersion()
-	if err != nil {
-		return false, err
+	f.parseGoBuildInfo()
+	return f.goCgoEnabled, nil
+}
+
+func (f *File) parseGoBuildInfo() {
+	if f.goBuildInfoTried {
+		return
 	}
-	for _, kv := range f.goBuildInfo.Settings {
-		if kv.Key == "CGO_ENABLED" {
-			return kv.Value == "1", nil
+	f.goBuildInfoTried = true
+
+	vers, mod := f.readBuildInfoMagic()
+	f.goVersionParsed = vers
+	if vers == "" {
+		f.goVersionParsed = f.readRuntimeBuildVersion()
+	}
+	if mod != "" {
+		if bi, err := debug.ParseBuildInfo(mod); err == nil {
+			f.goBuildInfo = bi
+			for _, kv := range bi.Settings {
+				if kv.Key == "CGO_ENABLED" {
+					f.goCgoEnabled = kv.Value == "1"
+					break
+				}
+			}
 		}
 	}
-	// On some platforms GCO_ENABLED might be missing b/c they don't support
-	// CGO at all.
-	return false, nil
+}
+
+// readBuildInfoMagic searches for the "\xff Go buildinf:" blob in .go.buildinfo
+// and writable PT_LOAD segments. It uses pfelf's own readers rather than
+// debug/buildinfo.Read so it also works on non-standard ELF files and coredumps.
+func (f *File) readBuildInfoMagic() (vers, mod string) {
+	const buildInfoHdrLen = 32
+
+	type blobSource struct {
+		r io.ReaderAt // reads relative to start (file offsets for on-disk ELFs)
+		// start and size delimit the search window; alignOffset aligns magic checks.
+		start       uint64
+		size        uint64
+		alignOffset uint64
+	}
+
+	var sources []blobSource
+	if !f.InsideCore {
+		if s := f.Section(".go.buildinfo"); s != nil && s.FileSize >= buildInfoHdrLen {
+			sources = append(sources, blobSource{
+				r: io.NewSectionReader(s, 0, int64(s.FileSize)), start: 0, size: s.FileSize,
+				alignOffset: s.Offset,
+			})
+		}
+		for i := range f.Progs {
+			p := &f.Progs[i]
+			if p.Type != elf.PT_LOAD || p.Flags&elf.PF_W == 0 || p.Flags&elf.PF_X != 0 {
+				continue
+			}
+			// Prefer .go.buildinfo when it already lies inside this segment.
+			if bi := f.Section(".go.buildinfo"); bi != nil &&
+				bi.Offset >= p.Off && bi.Offset+bi.FileSize <= p.Off+p.Filesz {
+				continue
+			}
+			sources = append(sources, blobSource{
+				r: p, start: 0, size: p.Filesz, alignOffset: p.Off,
+			})
+		}
+	} else {
+		// Coredump-backed files: read through mapped virtual memory.
+		for i := range f.Progs {
+			p := &f.Progs[i]
+			if p.Type != elf.PT_LOAD || p.Flags&elf.PF_W == 0 || p.Flags&elf.PF_X != 0 || p.Filesz < buildInfoHdrLen {
+				continue
+			}
+			sources = append(sources, blobSource{
+				r: virtualSegmentReader{pfelf: f, base: p.Vaddr}, start: p.Vaddr, size: p.Filesz,
+			})
+		}
+	}
+
+	for _, src := range sources {
+		off, ok := findAlignedMagic(src.r, src.size, src.alignOffset)
+		if !ok {
+			continue
+		}
+		hdr := make([]byte, buildInfoHdrLen)
+		if _, err := src.r.ReadAt(hdr, int64(off)); err != nil {
+			continue
+		}
+		ptrSize := int(hdr[14])
+		flags := hdr[15]
+		if ptrSize != 4 && ptrSize != 8 {
+			continue
+		}
+		var bo binary.ByteOrder = binary.LittleEndian
+		if flags&1 != 0 {
+			bo = binary.BigEndian
+		}
+
+		if flags&2 != 0 {
+			// Go 1.18+ inline strings (only need partial headers for modinfo).
+			// Mod string can be tens of KB (module dependency list); read up to 1 MiB once.
+			full := make([]byte, 1<<20)
+			m, _ := src.r.ReadAt(full, int64(off))
+			if m > 32 {
+				vers, mod = decodeInlineBuildInfoStrings(full[:m], 32)
+			}
+		} else {
+			// Go 1.12 - 1.17 pointer-based strings (virtual addresses).
+			var versPtr, modPtr uint64
+			if ptrSize == 8 {
+				versPtr = bo.Uint64(hdr[16:24])
+				modPtr = bo.Uint64(hdr[24:32])
+			} else {
+				versPtr = uint64(bo.Uint32(hdr[16:20]))
+				modPtr = uint64(bo.Uint32(hdr[20:24]))
+			}
+			vers = f.readGoStringAtVA(versPtr, ptrSize, bo)
+			mod = f.readGoStringAtVA(modPtr, ptrSize, bo)
+		}
+		if vers != "" {
+			return vers, mod
+		}
+	}
+	return "", ""
+}
+
+type virtualSegmentReader struct {
+	pfelf *File
+	base  uint64
+}
+
+func (v virtualSegmentReader) ReadAt(p []byte, off int64) (int, error) {
+	return v.pfelf.ReadVirtualMemory(p, int64(v.base)+off)
+}
+
+func findAlignedMagic(r io.ReaderAt, size, alignOffset uint64) (int64, bool) {
+	const (
+		chunkSize = 1 << 20
+		align     = 16
+		hdrLen    = 32
+	)
+	if size < hdrLen {
+		return 0, false
+	}
+	// Align search start so that (alignOffset + pos) % align == 0.
+	rem0 := (align - (alignOffset % align)) % align
+	buf := make([]byte, chunkSize)
+	for pos := rem0; pos+hdrLen <= size; {
+		chunkLen := uint64(chunkSize)
+		if chunkLen > size-pos {
+			chunkLen = size - pos
+		}
+		n, _ := r.ReadAt(buf[:chunkLen], int64(pos))
+		if n <= 0 {
+			return 0, false
+		}
+		data := buf[:n]
+		for i := 0; i+hdrLen <= len(data); {
+			j := bytes.Index(data[i:], goBuildInfoMagic)
+			if j < 0 {
+				break
+			}
+			cand := i + j
+			if (alignOffset+pos+uint64(cand))%align == 0 {
+				return int64(pos) + int64(cand), true
+			}
+			i = cand + 1
+		}
+		if uint64(n) < chunkLen {
+			break
+		}
+		// chunkSize is a multiple of 16, so alignment is preserved across chunks.
+		pos += uint64(n)
+	}
+	return 0, false
+}
+
+func decodeInlineBuildInfoStrings(buf []byte, hdrOff int) (vers, mod string) {
+	if len(buf) < hdrOff+1 {
+		return "", ""
+	}
+	vl, n := binary.Uvarint(buf[hdrOff:])
+	if n <= 0 || vl > uint64(len(buf)-hdrOff-n) {
+		return "", ""
+	}
+	p := hdrOff + n
+	vers = string(buf[p : p+int(vl)])
+	p += int(vl)
+	if p >= len(buf) {
+		return vers, ""
+	}
+	ml, n2 := binary.Uvarint(buf[p:])
+	if n2 <= 0 || ml > uint64(len(buf)-p-n2) {
+		return vers, ""
+	}
+	mod = string(buf[p+n2 : p+n2+int(ml)])
+	// Strip the 16-byte start/end sentinels around modinfo (same as runtime/debug).
+	if len(mod) >= 33 && mod[len(mod)-17] == '\n' {
+		mod = mod[16 : len(mod)-16]
+	} else {
+		mod = ""
+	}
+	return vers, mod
+}
+
+func (f *File) readGoStringAtVA(strHdrAddr uint64, ptrSize int, bo binary.ByteOrder) string {
+	buf := make([]byte, 2*ptrSize)
+	if n, err := f.ReadVirtualMemory(buf, int64(strHdrAddr)); n != len(buf) || err != nil {
+		return ""
+	}
+	var dp, dl uint64
+	if ptrSize == 8 {
+		dp, dl = bo.Uint64(buf[:8]), bo.Uint64(buf[8:16])
+	} else {
+		dp, dl = uint64(bo.Uint32(buf[:4])), uint64(bo.Uint32(buf[4:8]))
+	}
+	if dp == 0 || dl == 0 || dl > 1<<20 {
+		return ""
+	}
+	s := make([]byte, dl)
+	if n, err := f.ReadVirtualMemory(s, int64(dp)); n != int(dl) || err != nil {
+		return ""
+	}
+	return string(s)
+}
+
+// readRuntimeBuildVersion reads the Go version from the runtime.buildVersion global
+// (Go 1.2+), useful for old or buildinfo-stripped binaries that retain a symbol table.
+func (f *File) readRuntimeBuildVersion() string {
+	sym, err := f.findSymtabSymbol("runtime.buildVersion")
+	if err != nil || sym == nil {
+		return ""
+	}
+	return f.readGoStringAtVA(uint64(sym.Address), 8, binary.LittleEndian)
+}
+
+// findSymtabSymbol looks up a symbol in .symtab without requiring dynamic hashes.
+func (f *File) findSymtabSymbol(name string) (*libpf.Symbol, error) {
+	var found *libpf.Symbol
+	err := f.VisitSymbols(func(s libpf.Symbol) bool {
+		if string(s.Name) == name {
+			sym := s
+			found = &sym
+			return false
+		}
+		return true
+	})
+	if found != nil {
+		return found, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, libpf.ErrSymbolNotFound
 }
 
 // DebuglinkFileName returns the debug file linked by .gnu_debuglink if any
@@ -1144,7 +1388,16 @@ func (f *File) DynString(tag elf.DynTag) ([]string, error) {
 	return dynStrings, nil
 }
 
-// IsGolang determines if this ELF is a Golang executable
+// IsGolang determines if this ELF is a Golang executable or shared library.
 func (f *File) IsGolang() bool {
-	return f.Section(".go.buildinfo") != nil || f.Section(".gopclntab") != nil
+	if f.Section(".go.buildinfo") != nil || f.Section(".gopclntab") != nil {
+		return true
+	}
+	// PIE and external-linked binaries may lack a .gopclntab section, and stripped
+	// binaries may lack .go.buildinfo; check Go build ID note and Go buildinfo magic.
+	if _, err := f.GetGoBuildID(); err == nil {
+		return true
+	}
+	v, _ := f.GoVersion()
+	return v != ""
 }

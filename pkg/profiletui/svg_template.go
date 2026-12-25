@@ -25,6 +25,10 @@ const svgTemplate = `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height
   .ext-btn text { font-size: 10px; fill: #464646; text-anchor: middle; pointer-events: none; }
   .ext-btn:hover rect { fill: #e1e1e1; }
   #cpu-cells-group g.pc-cpu-cell:hover rect { stroke: #111 !important; stroke-width: 1.2px; }
+  #cpu-fixed-panel.collapsed #cpu-cells-group,
+  #cpu-fixed-panel.collapsed #ext-cpu-all,
+  #cpu-fixed-panel.collapsed #ext-cpu-none,
+  #cpu-fixed-panel.collapsed #ext-cpu-invert { display: none; }
 </style>
 <script type="text/ecmascript"><![CDATA[
 "use strict";
@@ -39,6 +43,7 @@ var PC = {
   cellF: null, cellC: null, cellB: null, cellN: null, nCells: 0,
   selLo: 0, selHi: 0, cpuOn: null, cpuMap: null,
   zoomNode: 0, selected: 0, query: "",
+  cpuCollapsed: false,
   dragging: null, cpuDrag: null, colorOf: null
 };
 
@@ -210,24 +215,29 @@ function pcInit() {
   var gridEl = document.getElementById("cpu-fixed-panel");
   var tlEl = document.getElementById("pc-timebar");
   PC.cpuHoverDrag = null;
+  function effectiveCpuPanelH() {
+    var M = PC.meta;
+    return PC.cpuCollapsed ? 22.0 : (M.panelH || 52);
+  }
   function pinCpuPanel() {
     if (!gridEl) return;
     var svg = document.getElementById("pc-svg");
     if (!svg || !svg.getBoundingClientRect) return;
     var M = PC.meta;
     var r = svg.getBoundingClientRect();
-    var s = r.width ? (r.width / (M.svgW || 1600)) : ((PC.curViewH || M.svgH) / (r.height || M.svgH));
+    var s = r.width ? (r.width / (M.svgW || 1600)) : 1;
     if (!s || s <= 0) s = 1;
-    var ph = M.panelH || 52;
+    var ph = effectiveCpuPanelH();
     var tlH = M.tlGroupH || 62;
     var gap = 6;
     var dockH = tlH + gap + ph;
 
-    // Ensure the SVG canvas is tall enough for (a) the dock when scrolled to the very bottom
-    // so no flame rows are permanently hidden behind it, and (b) the viewport height at scroll=0.
+    // Ensure the SVG canvas is tall enough that, when scrolled to the very bottom, the lowest
+    // flamegraph row is completely above the pinned dock (never permanently hidden behind it).
     var flameBottom = PC.flameBottomY || M.yTop;
     var topClearance = M.yTop + 40;
-    var vbH = Math.ceil(Math.max(flameBottom + dockH + 24, topClearance + dockH + 40, (window.innerHeight / s) + 8));
+    var vpSvgH = (window.innerHeight || 0) / s;
+    var vbH = Math.ceil(Math.max(flameBottom + dockH + 24, topClearance + dockH + 40, vpSvgH));
     if (PC.curViewH !== vbH) {
       PC.curViewH = vbH;
       svg.setAttribute("viewBox", "0 0 " + (M.svgW || 1600) + " " + vbH);
@@ -247,6 +257,24 @@ function pcInit() {
     var ty = cy - gap - tlH;
     gridEl.setAttribute("transform", "translate(0," + cy.toFixed(1) + ")");
     if (tlEl) tlEl.setAttribute("transform", "translate(0," + ty.toFixed(1) + ")");
+    gridEl.setAttribute("data-cpu-bottom-y", (cy + ph).toFixed(1));
+    if (tlEl) tlEl.setAttribute("data-tl-top-y", ty.toFixed(1));
+  }
+  function applyCpuFoldState() {
+    if (!gridEl) return;
+    if (PC.cpuCollapsed) gridEl.classList.add("collapsed");
+    else gridEl.classList.remove("collapsed");
+    var bgR = document.getElementById("cpu-panel-bg");
+    if (bgR) bgR.setAttribute("height", effectiveCpuPanelH().toFixed(1));
+    var lbl = document.getElementById("ext-cpu-fold-label");
+    if (lbl) lbl.textContent = PC.cpuCollapsed ? "Show" : "Hide";
+    var title = document.getElementById("cpu-panel-title");
+    if (title) {
+      title.textContent = PC.cpuCollapsed
+        ? ("CPUs (" + PC.meta.ncpu + ") — collapsed (click Show to expand)")
+        : ("CPUs (" + PC.meta.ncpu + ") — click toggle · drag sweep · dbl-click isolate · Ctrl-click solo");
+    }
+    PC.pinCpuPanel();
   }
   window.addEventListener("scroll", pinCpuPanel);
   window.addEventListener("resize", pinCpuPanel);
@@ -311,6 +339,10 @@ function pcInit() {
   bindBtn("ext-cpu-invert", function () {
     for (var j = 0; j < PC.cpuOn.length; j++) pcSetCpu(j, PC.cpuOn[j] ? 0 : 1);
     pcRender();
+  });
+  bindBtn("ext-cpu-fold", function () {
+    PC.cpuCollapsed = !PC.cpuCollapsed;
+    applyCpuFoldState();
   });
 
   var si = document.getElementById("pc-search-input");
@@ -779,21 +811,22 @@ __INFO_SVG__
 <g id="pc-frames">__RECTS_SVG__</g>
 
 <g id="pc-timebar" transform="translate(0,__TL_Y__)">
-  <rect id="tl-bg" x="__MARGINX__" y="__HIST_Y__" width="__INNER_W__" height="__TB_H__" fill="#fafafa" stroke="#c8c8c8" stroke-width="0.5"/>
+  <rect id="tl-bg" x="__MARGINX__" y="0" width="__INNER_W__" height="__TL_BG_H__" fill="#fafafa" stroke="#c8c8c8" stroke-width="0.8"/>
   <g id="pc-hist">__HIST_SVG__</g>
   <rect id="tl-shade-l" x="__MARGINX__" y="__HIST_Y__" width="0" height="__TB_H__" fill="#787878" fill-opacity="0.25" pointer-events="none"/>
   <rect id="tl-shade-r" x="__MARGINX__" y="__HIST_Y__" width="0" height="__TB_H__" fill="#787878" fill-opacity="0.25" pointer-events="none"/>
   <rect id="tl-edge-l" x="__MARGINX__" y="__HIST_Y__" width="3" height="__TB_H__" fill="#285ac8" pointer-events="none" class="hide"/>
   <rect id="tl-edge-r" x="__MARGINX__" y="__HIST_Y__" width="3" height="__TB_H__" fill="#285ac8" pointer-events="none" class="hide"/>
   <rect id="tl-hit" x="__MARGINX__" y="__HIST_Y__" width="__INNER_W__" height="__TB_H__"/>
-  <text id="tl-tick-0" x="__MARGINX__" y="__TICK_Y__" font-size="10" fill="#666">__T0_LABEL__</text>
-  <text id="tl-tick-1" x="__RIGHT_X__" y="__TICK_Y__" text-anchor="end" font-size="10" fill="#666">__T1_LABEL__</text>
+  <text id="tl-tick-0" x="__MARGINX__" y="__TICK_Y__" font-size="10" fill="#555">__T0_LABEL__</text>
+  <text id="tl-tick-1" x="__RIGHT_X__" y="__TICK_Y__" text-anchor="end" font-size="10" fill="#555">__T1_LABEL__</text>
 </g>
 
 <g id="cpu-fixed-panel" transform="translate(0,__CPU_PANEL_Y__)">
-  <rect id="cpu-panel-bg" x="0" y="0" width="__SVG_WIDTH__" height="__PANEL_H__" fill="#ffffff" stroke="#5dade2" stroke-width="1.5"/>
-  <text id="cpu-panel-title" x="__MARGINX__" y="15" font-size="11" fill="#333" font-weight="bold">CPUs (__NCPU_LABEL__) — click to toggle (multi-select) · drag to sweep · double-click isolate · Ctrl-click solo</text>
+  <rect id="cpu-panel-bg" x="0" y="0" width="__SVG_WIDTH__" height="__PANEL_H__" fill="#ffffff" fill-opacity="1" stroke="#5dade2" stroke-width="1.5"/>
+  <text id="cpu-panel-title" x="__MARGINX__" y="14" font-size="11" fill="#333" font-weight="bold">CPUs (__NCPU_LABEL__) — click toggle · drag sweep · dbl-click isolate · Ctrl-click solo</text>
   <g id="cpu-panel-btns">
+    <g id="ext-cpu-fold" class="ext-btn" style="cursor:pointer"><rect x="__BTN_FOLD_X__" y="2" width="44" height="15" rx="2" fill="#f0f0f0" stroke="#bebebe"/><text id="ext-cpu-fold-label" x="__BTN_FOLD_TX__" y="13" font-size="10" fill="#333" text-anchor="middle" pointer-events="none">Hide</text></g>
     <g id="ext-cpu-all" class="ext-btn" style="cursor:pointer"><rect x="__BTN_ALL_X__" y="2" width="40" height="15" rx="2" fill="#f0f0f0" stroke="#bebebe"/><text x="__BTN_ALL_TX__" y="13" font-size="10" fill="#333" text-anchor="middle" pointer-events="none">All</text></g>
     <g id="ext-cpu-none" class="ext-btn" style="cursor:pointer"><rect x="__BTN_NONE_X__" y="2" width="42" height="15" rx="2" fill="#f0f0f0" stroke="#bebebe"/><text x="__BTN_NONE_TX__" y="13" font-size="10" fill="#333" text-anchor="middle" pointer-events="none">None</text></g>
     <g id="ext-cpu-invert" class="ext-btn" style="cursor:pointer"><rect x="__BTN_INV_X__" y="2" width="46" height="15" rx="2" fill="#f0f0f0" stroke="#bebebe"/><text x="__BTN_INV_TX__" y="13" font-size="10" fill="#333" text-anchor="middle" pointer-events="none">Invert</text></g>

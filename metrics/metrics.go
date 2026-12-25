@@ -15,9 +15,13 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 )
 
 var (
+	// metricsProviderConfigured indicates if Start() was called with a real (non-noop) metric meter.
+	metricsProviderConfigured bool
+
 	// prevTimestamp holds the timestamp of the buffered metrics
 	prevTimestamp uint32
 
@@ -45,7 +49,19 @@ var (
 	gauges   = map[MetricID]metric.Int64Gauge{}
 )
 
+// Enabled reports whether a real (non-noop) metric meter was provided to Start().
+func Enabled() bool { return metricsProviderConfigured }
+
+// Start initializes the OTel metric instruments for a predefined set of
+// metric definitions. It must be called before any goroutine begins
+// calling AddSlice or Add.
 func Start(meter metric.Meter) {
+	mutex.Lock()
+	defer mutex.Unlock()
+
+	_, isNoop := any(meter).(noop.Meter)
+	metricsProviderConfigured = !isNoop
+
 	defs := GetDefinitions()
 	metricTypes = make(map[MetricID]MetricType, len(defs))
 	for _, md := range defs {
@@ -53,6 +69,11 @@ func Start(meter metric.Meter) {
 			continue
 		}
 		metricTypes[md.ID] = md.Type
+
+		if !metricsProviderConfigured {
+			continue
+		}
+
 		switch typ := md.Type; typ {
 		case MetricTypeCounter:
 			counter, err := meter.Int64Counter(md.Field,
