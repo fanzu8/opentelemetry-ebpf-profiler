@@ -33,6 +33,7 @@ func TestLayoutTimelineAtBottomAndSingleKeysLine(t *testing.T) {
 	for _, withTL := range []bool{false, true} {
 		m, err := BuildModelFromCollapsed(t.Context(), p)
 		require.NoError(t, err)
+		m.lang = langZH
 		if withTL {
 			m.AttachTimeline(tl)
 		}
@@ -91,7 +92,7 @@ func TestTUILayoutLongPathTruncatedFixedTwoLinesAndCopy(t *testing.T) {
 
 	for _, w := range []int{60, 80, 120, 200} {
 		var buf strings.Builder
-		m := &Model{summary: "test", width: w, height: 24, visible: treeNodes{rootN, a, b}, tree: treeNodes{rootN, a, b}, cursor: 2, clipOut: &buf}
+		m := &Model{summary: "test", width: w, height: 24, visible: treeNodes{rootN, a, b}, tree: treeNodes{rootN, a, b}, cursor: 2, clipOut: &buf, lang: langZH}
 		v := m.View()
 		lines := strings.Split(v, "\n")
 		require.Len(t, lines, 24)
@@ -143,7 +144,7 @@ func TestTUISelectedValueTracksCPUAndWindow(t *testing.T) {
 	// lateOnly appears ONLY at 9s on CPU 1.
 	tl.Samples = append(tl.Samples, TimelineSample{Off: int64(9 * time.Second), CPU: 1, StackID: 2})
 
-	m := &Model{summary: "test", width: 110, height: 30}
+	m := &Model{summary: "test", width: 110, height: 30, lang: langZH}
 	m.AttachTimeline(tl)
 	// Select 'hot' node (children sorted alphabetically: cold first, hot second)
 	m.moveVertical(1)          // main

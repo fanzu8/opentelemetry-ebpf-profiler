@@ -62,7 +62,7 @@ func (s *screenSim) render(view string, altScreen bool, prevLines int) int {
 func TestSimulatedBubbleTeaScreenShowsSelectedAndWraps(t *testing.T) {
 	// Build a model with a selected name long enough to require truncation at width=80,
 	// and run screen simulation at width=180 so value/self/focus/children stay visible.
-	m := &Model{summary: "sim", width: 180, height: 24}
+	m := &Model{summary: "sim", width: 180, height: 24, lang: langZH}
 	r1 := strings.Repeat("VeryLongFunctionTemplateParam<SomeNamespace::InnerType, 0x12345>", 3)
 	r2 := strings.Repeat("AnotherDeepFrameWithTemplates<std::vector<int, std::allocator<int>>>", 3)
 	r3 := "LeafFnX"

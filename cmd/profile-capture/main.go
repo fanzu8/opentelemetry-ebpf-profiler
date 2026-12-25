@@ -625,7 +625,7 @@ View:
     v            switch view: flamegraph -> all frames -> Top functions
     ↑/↓, j/k     move to parent/child frame or select row (Top view)
     ←/→, h       move to previous/next sibling frame
-    l            switch TUI display language: 中文 <-> English (shown as en(l) / 中文(l))
+    l            switch TUI display language: English <-> 中文 (shown as 中文(l) / en(l))
     enter        zoom/focus selected subtree (in Top view: jump to frames of selected function)
     backspace    zoom out to parent
     r            reset to root view

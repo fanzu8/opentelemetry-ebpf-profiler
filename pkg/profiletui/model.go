@@ -163,7 +163,7 @@ type Model struct {
 	lastCopied     string    // last full path copied via 'p' (for status feedback & tests)
 	copyNotice     string    // transient status note shown in footer after copy
 	tlRangeSamples int64     // sample count in selected time/CPU window
-	lang           int       // langZH (default) or langEN; toggled with 'l'
+	lang           int       // langEN (default) or langZH; toggled with 'l'
 	fileName       string    // name of the currently opened .collapsed file
 }
 

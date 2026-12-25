@@ -74,6 +74,7 @@ func TestTUITimelineInteraction(t *testing.T) {
 	require.False(t, m.TLActive())
 	loadedTL, err := ReadTimeline(collapsedPath + ".tl")
 	require.NoError(t, err)
+	m.lang = langZH
 	m.AttachTimeline(loadedTL)
 	require.True(t, m.TLActive())
 
@@ -108,7 +109,7 @@ func TestTUITimelineCPUFilterShowsCPUNumber(t *testing.T) {
 		tl.Stacks = append(tl.Stacks, fmt.Sprintf("app;cpu%d", cpu))
 		tl.Samples = append(tl.Samples, TimelineSample{Off: int64(cpu) * int64(100*time.Millisecond), CPU: int32(cpu), StackID: uint32(cpu)})
 	}
-	m := &Model{summary: "test", width: 110, height: 30}
+	m := &Model{summary: "test", width: 110, height: 30, lang: langZH}
 	m.AttachTimeline(tl)
 
 	v := ansi.Strip(m.View())
@@ -305,20 +306,19 @@ func TestTUILayoutLangAndBracketKeys(t *testing.T) {
 	press(m, tea.KeyRunes, "{") // shift left
 	require.Equal(t, l1, m.tlLo, "{ (Shift+[) must shift window back left")
 
-	// Language toggle with 'l'
+	// Default language is English; pressing 'l' toggles to 中文 and back.
+	vEn := ansi.Strip(m.View())
+	require.Contains(t, vEn, "Step(1/2/3);")
+	require.Contains(t, vEn, "Range: ")
+	require.Contains(t, vEn, "中文(l);")
+	press(m, tea.KeyRunes, "l")
 	vZH := ansi.Strip(m.View())
 	require.Contains(t, vZH, "时间轴: 步长(1/2/3);")
 	require.Contains(t, vZH, "状态: 时间范围: ")
+	require.Contains(t, vZH, "en(l);")
+	require.NotContains(t, vZH, "Step(1/2/3);")
 	press(m, tea.KeyRunes, "l")
-	vEN := ansi.Strip(m.View())
-	require.Contains(t, vEN, "Step(1/2/3);")
-	require.Contains(t, vEN, "Left([);")
-	require.Contains(t, vEN, "中文(l);")
-	require.Contains(t, vEN, "Range: ")
-	require.Contains(t, vEN, "View=")
-	require.NotContains(t, vEN, "步长")
-	press(m, tea.KeyRunes, "l")
-	require.Contains(t, ansi.Strip(m.View()), "步长(1/2/3);")
+	require.Contains(t, ansi.Strip(m.View()), "Step(1/2/3);")
 }
 
 func TestStatusLineTimeRangeHighlightedBlue(t *testing.T) {
@@ -329,7 +329,7 @@ func TestStatusLineTimeRangeHighlightedBlue(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		tl.Samples = append(tl.Samples, TimelineSample{Off: int64(i) * int64(time.Second), CPU: 0, StackID: 0})
 	}
-	m := &Model{width: 180, height: 30, clipOut: io.Discard}
+	m := &Model{width: 180, height: 30, clipOut: io.Discard, lang: langZH}
 	m.AttachTimeline(tl)
 	m.tlLo, m.tlHi = 0, 399
 	m.applyTimelineWindow()
@@ -338,7 +338,6 @@ func TestStatusLineTimeRangeHighlightedBlue(t *testing.T) {
 	for _, s := range []string{m.statusLineText(), m.View()} {
 		plain := ansi.Strip(s)
 		require.Contains(t, plain, "时间范围: ")
-		// Extract substring starting after "时间范围: " and verify it starts with blue ANSI code.
 		idx := strings.Index(s, "时间范围: ")
 		require.GreaterOrEqual(t, idx, 0)
 		rest := s[idx+len("时间范围: "):]
@@ -347,7 +346,6 @@ func TestStatusLineTimeRangeHighlightedBlue(t *testing.T) {
 		require.Greater(t, codeEnd, 0)
 		sgr := rest[:codeEnd+1]
 		require.Contains(t, sgr, "38;5;39")
-		// Also ensure reset happens after range before ';'
 		afterM := rest[codeEnd+1:]
 		semiIdx := strings.Index(afterM, ";")
 		require.Greater(t, semiIdx, 0)

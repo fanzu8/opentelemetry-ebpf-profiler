@@ -1,9 +1,10 @@
 package tui
 
 // TUI display language (toggled at runtime with the 'l' key).
+// Zero value is English so a fresh Model defaults to English; press 'l' for 中文.
 const (
-	langZH = 0
-	langEN = 1
+	langEN = 0
+	langZH = 1
 )
 
 func (m *Model) isEN() bool { return m.lang == langEN }

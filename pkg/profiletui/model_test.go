@@ -26,6 +26,7 @@ func TestParseCollapsedAndModel(t *testing.T) {
 	m, err := BuildModelFromCollapsed(t.Context(), path)
 	require.NoError(t, err)
 	require.NotNil(t, m)
+	m.lang = langZH
 	require.Contains(t, m.summary, "sample.collapsed")
 	require.Contains(t, m.summary, "stacks=3")
 
@@ -133,6 +134,7 @@ func TestFooterShortcutsVisible(t *testing.T) {
 	require.NoError(t, tree.Add([]string{"svc", "main", "fib"}, 10))
 	m, err := tree.BuildProfileModel("samples", "")
 	require.NoError(t, err)
+	m.lang = langZH
 	m.width, m.height = 100, 30
 	view := m.View()
 	lines := strings.Split(strings.TrimSuffix(view, "\n"), "\n")
