@@ -41,9 +41,28 @@ func TestParseColorSchemeShorthandsAndStrict(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, ColorSchemeGrafana, cs)
 	}
-	for _, s := range []string{"blue", "xyz", "rainbow", "fire2"} {
+	for _, s := range []string{"xyz", "rainbow", "fire2"} {
 		_, err := ParseColorSchemeStrict(s)
 		require.Error(t, err, "scheme %q must be rejected", s)
+	}
+	// Empty defaults to grafana.
+	cs, err := ParseColorSchemeStrict("")
+	require.NoError(t, err)
+	require.Equal(t, ColorSchemeGrafana, cs)
+
+	// Extended flamegraph.pl palettes.
+	extended := map[string]ColorScheme{
+		"neon": ColorSchemeNeon, "pastel": ColorSchemePastel, "mem": ColorSchemeMem,
+		"java": ColorSchemeJava, "red": ColorSchemeRed, "green": ColorSchemeGreen,
+		"blue": ColorSchemeBlue, "aqua": ColorSchemeAqua, "yellow": ColorSchemeYellow,
+		"purple": ColorSchemePurple, "orange": ColorSchemeOrange, "pink": ColorSchemePink,
+	}
+	for name, want := range extended {
+		got, err := ParseColorSchemeStrict(name)
+		require.NoError(t, err, "scheme %q", name)
+		require.Equal(t, want, got)
+		c := barHexColor(want, "main.main")
+		require.Regexp(t, "^#[0-9a-f]{6}$", c, "scheme %q color", name)
 	}
 }
 

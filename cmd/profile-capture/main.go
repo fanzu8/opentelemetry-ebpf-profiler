@@ -604,7 +604,9 @@ Run / Output:
 View:
   --tui, -T <FILE.collapsed>   open a saved .collapsed file in interactive TUI viewer
   --svg, -S <OUT.svg> <FILE>   export an interactive SVG flamegraph (adds .1 before .svg if exists)
-  --color-scheme, -cs <NAME>   flamegraph colors for --tui / --svg: grafana (default, g) or fire (f)
+  --color-scheme, -cs <NAME>   flamegraph colors for --tui / --svg (default grafana):
+                               grafana(g), fire(f), neon, pastel, mem, java, red, green,
+                               blue, aqua, yellow, purple, orange, pink
 
   TUI timeline keys (active when companion <file>.tl exists alongside .collapsed):
     1/2/3        set move step size: coarse (~T/50, default) / standard (~T/200) / fine (10ms)
