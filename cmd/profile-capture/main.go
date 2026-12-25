@@ -765,7 +765,13 @@ View:
 	if output == "" {
 		log.Fatalf("invalid --output: empty path")
 	}
+	if fi, err := os.Stat(output); err == nil && fi.IsDir() {
+		log.Fatalf("invalid --output %q: is a directory, expected a file path", output)
+	}
 	if raw != "" {
+		if fi, err := os.Stat(raw); err == nil && fi.IsDir() {
+			log.Fatalf("invalid --jsonl %q: is a directory, expected a file path", raw)
+		}
 		absOut, err1 := filepath.Abs(output)
 		absRaw, err2 := filepath.Abs(raw)
 		if err1 == nil && err2 == nil && absOut == absRaw {
@@ -929,20 +935,17 @@ func numberedPath(path string, n int) string {
 }
 
 func reserveUniquePath(path string, reserved map[string]bool) (string, error) {
-	isDirPath := false
 	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
-		isDirPath = true
+		return "", fmt.Errorf("path %q is a directory, expected a file path", path)
 	}
-	if !isDirPath {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			abs, aerr := filepath.Abs(path)
-			if aerr != nil {
-				abs = path
-			}
-			if !reserved[abs] {
-				reserved[abs] = true
-				return path, nil
-			}
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		abs, aerr := filepath.Abs(path)
+		if aerr != nil {
+			abs = path
+		}
+		if !reserved[abs] {
+			reserved[abs] = true
+			return path, nil
 		}
 	}
 	for n := 1; ; n++ {
