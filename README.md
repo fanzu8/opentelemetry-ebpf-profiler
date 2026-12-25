@@ -116,6 +116,38 @@ that reimplements the backend (collection, data storage, symbolization and UI)
 portion of the eBPF profiler. Note that devfiler is not a real production backend
 and should not be used as such. It is solely aimed at testing, experimentation and development.
 
+## Standalone CLI: `profile-capture`
+
+A self-contained, statically-linked Linux amd64 CLI (`cmd/profile-capture`) for
+ad-hoc CPU profiling with an interactive TUI viewer and interactive SVG export.
+It supports Linux 4.18+ kernels (low-kernel compatibility branch).
+
+```sh
+# Capture a process (99Hz by default)
+./profile-capture -p 12345 -o pid.collapsed
+
+# Filter by container ID / cgroup / thread name / process name
+./profile-capture -cid a1b2c3d4e5f6 -o container.collapsed
+./profile-capture -C 'pod6a96cb0b' -o pod.collapsed
+./profile-capture --t-comm 'php*' --process php -o php.collapsed
+
+# View in terminal TUI (press l to switch 中文/English)
+./profile-capture --tui pid.collapsed
+
+# Export an interactive SVG flamegraph (timeline + CPU filter in the browser)
+./profile-capture --svg pid.svg pid.collapsed
+```
+
+![profile-capture TUI demo](docs/images/profile-capture-tui.gif)
+
+TUI interactions shown above: select frames with arrow/j/k keys (top header shows
+`文件` / `当前选中` / `调用路径`), move and resize the time window (`[` `]` `{` `}`
+`+/-`), switch CPU filter (`c`), switch view between flamegraph / all frames /
+Top functions (`v`), toggle 中文/English (`l`), copy full path (`p`), reset (`0`).
+See `./profile-capture --help` for all options and color schemes
+(`grafana` default, `fire`, `neon`, `pastel`, `mem`, `java`, `red`, `green`,
+`blue`, `aqua`, `yellow`, `purple`, `orange`, `pink`).
+
 ## Development
 
 To understand how this project works and learn more about profiling, check out [Profiling internals](doc/internals.md)
