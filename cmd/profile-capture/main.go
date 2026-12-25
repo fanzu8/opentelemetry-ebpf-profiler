@@ -604,7 +604,7 @@ Run / Output:
 View:
   --tui, -T <FILE.collapsed>   open a saved .collapsed file in interactive TUI viewer
   --svg, -S <OUT.svg> <FILE>   export an interactive SVG flamegraph (adds .1 before .svg if exists)
-  --color-scheme, -cs <NAME>   flamegraph colors for --tui / --svg: fire (default, f) or grafana (g)
+  --color-scheme, -cs <NAME>   flamegraph colors for --tui / --svg: grafana (default, g) or fire (f)
 
   TUI timeline keys (active when companion <file>.tl exists alongside .collapsed):
     1/2/3        set move step size: coarse (~T/50, default) / standard (~T/200) / fine (10ms)
@@ -671,8 +671,8 @@ View:
 	flag.StringVar(&tuiFile, "T", "", "alias for --tui")
 	flag.StringVar(&svgOut, "svg", "", "export interactive SVG flamegraph to file (pass .collapsed as argument)")
 	flag.StringVar(&svgOut, "S", "", "alias for --svg")
-	flag.StringVar(&colorScheme, "color-scheme", "fire", "flamegraph color scheme: fire (or f) / grafana (or g)")
-	flag.StringVar(&colorScheme, "cs", "fire", "alias for --color-scheme")
+	flag.StringVar(&colorScheme, "color-scheme", "grafana", "flamegraph color scheme: grafana (or g) / fire (or f)")
+	flag.StringVar(&colorScheme, "cs", "grafana", "alias for --color-scheme")
 
 	// Run
 	flag.Var(durationValue{&duration}, "duration", "capture duration")

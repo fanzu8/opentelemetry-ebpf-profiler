@@ -32,7 +32,7 @@ const svgInnerW = svgWidth - 2*svgMarginX
 // If a companion "<collapsed>.tl" file exists, a draggable time axis and CPU filter
 // are embedded so the flamegraph recomputes live in the browser.
 func ExportSVG(collapsedPath, outPath string) error {
-	return ExportSVGWithScheme(collapsedPath, outPath, ColorSchemeFire)
+	return ExportSVGWithScheme(collapsedPath, outPath, ColorSchemeGrafana)
 }
 
 func ExportSVGWithScheme(collapsedPath, outPath string, scheme ColorScheme) error {

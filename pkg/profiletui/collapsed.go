@@ -54,7 +54,7 @@ func ParseCollapsed(path string) (entries map[string]int64, totalLines int, err 
 // label added by profile-capture) is kept as the root frame so services can be
 // compared; pass groupByService=false to view stacks as they are in the file.
 func BuildModelFromCollapsed(ctx context.Context, path string) (*Model, error) {
-	return BuildModelFromCollapsedWithScheme(ctx, path, ColorSchemeFire)
+	return BuildModelFromCollapsedWithScheme(ctx, path, ColorSchemeGrafana)
 }
 
 func BuildModelFromCollapsedWithScheme(ctx context.Context, path string, scheme ColorScheme) (*Model, error) {

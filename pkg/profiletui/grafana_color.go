@@ -260,14 +260,15 @@ func rgbToHSL(ri, gi, bi int) (h, s, l float64) {
 type ColorScheme string
 
 const (
-	// ColorSchemeFire is the classic warm orange/red flame color palette (default).
+	// ColorSchemeFire is the classic warm orange/red flame color palette.
 	ColorSchemeFire ColorScheme = "fire"
-	// ColorSchemeGrafana uses Grafana's package-based pastel palette.
+	// ColorSchemeGrafana uses Grafana's package-based pastel palette (default).
 	ColorSchemeGrafana ColorScheme = "grafana"
 )
 
-// ParseColorScheme parses a color scheme name or shorthand. Unknown values fall back to fire
-// (for internal default use); CLI callers should use ParseColorSchemeStrict to reject typos.
+// ParseColorScheme parses a color scheme name or shorthand. Empty falls back to grafana (default);
+// unknown values also fall back to grafana for internal use. CLI callers should use
+// ParseColorSchemeStrict to reject typos.
 func ParseColorScheme(s string) ColorScheme {
 	cs, _ := ParseColorSchemeStrict(s)
 	return cs
@@ -300,7 +301,8 @@ var firePalette = []string{
 
 // barHexColor returns a hex color for a frame label under the given scheme.
 func barHexColor(scheme ColorScheme, label string) string {
-	if scheme == ColorSchemeGrafana {
+	if scheme != ColorSchemeFire {
+		// Default (including zero-value model colorScheme) is grafana.
 		return grafanaBarColor(label)
 	}
 	// Classic warm flame palette: deterministic hash into rich red-orange-amber palette.
