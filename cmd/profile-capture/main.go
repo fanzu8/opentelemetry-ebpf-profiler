@@ -592,7 +592,7 @@ Filters:
   --process, -P <SUBSTR>       process name or exe substring (matches whole process incl. GC/JIT threads)
 
 Run / Output:
-  --duration, -i <TIME>        duration: 30s, 3m, or bare seconds (default 1m)
+  --duration, -i <TIME>        stop after TIME (30s, 3m, or bare seconds); default unlimited (Ctrl-C)
   --output, -o <FILE>          folded stacks (default profile.collapsed; adds .1 before ext if exists)
   --jsonl, -j <FILE>           also write per-sample JSONL events (optional)
   --freq, -F <HZ>              sampling frequency in Hz (default 99, alias: --samples-per-second)
@@ -648,7 +648,7 @@ View:
 		tuiFile       string
 		svgOut        string
 		colorScheme   string
-		duration      = 60 * time.Second
+		duration      time.Duration // zero = unlimited (stop with Ctrl-C/SIGTERM)
 		output        string
 		raw           string
 		samplesPerSec int
@@ -755,8 +755,11 @@ View:
 	if err != nil {
 		log.Fatalf("invalid --container-id: %v", err)
 	}
-	if duration <= 0 {
-		log.Fatalf("invalid --duration: must be > 0 (e.g. 30s, 3m, or bare seconds like 30); got %s", duration)
+	if duration < 0 {
+		log.Fatalf("invalid --duration: must be >= 0 (0 or omitted = unlimited until Ctrl-C); got %s", duration)
+	}
+	if samplesPerSec < 1 {
+		log.Fatalf("invalid --freq: must be >= 1 (Hz); got %d", samplesPerSec)
 	}
 	if output == "" {
 		log.Fatalf("invalid --output: empty path")
@@ -888,7 +891,11 @@ View:
 	}
 	time.Sleep(syncSettle)
 
-	log.Printf("capturing duration=%s (pre-synced %d target PIDs)", duration, len(cfg.InitialSyncPIDs))
+	if duration > 0 {
+		log.Printf("capturing duration=%s (pre-synced %d target PIDs)", duration, len(cfg.InitialSyncPIDs))
+	} else {
+		log.Printf("capturing until Ctrl-C (pre-synced %d target PIDs)", len(cfg.InitialSyncPIDs))
+	}
 	runCtx := ctx
 	if duration > 0 {
 		var cancel context.CancelFunc
