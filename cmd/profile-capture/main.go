@@ -101,9 +101,11 @@ type captureReporter struct {
 	cacheMu      sync.Mutex
 	cgroupCache  map[int]cgroupCacheEntry
 	writeErrs    []error
+	selfPID      int  // current process PID; excluded by default to avoid profiling ourselves
+	keepSelf     bool // true if user explicitly targeted our own PID via --pid
 }
 
-func newCaptureReporter(pidSet map[int]bool, comms []string, cgroup string, containerIDs []string, process, output, rawPath string) (*captureReporter, error) {
+func newCaptureReporter(pidSet map[int]bool, comms []string, cgroup string, containerIDs []string, process, output, rawPath string, includeSelf ...bool) (*captureReporter, error) {
 	r := &captureReporter{
 		pidSet:       pidSet,
 		comms:        comms,
@@ -117,6 +119,8 @@ func newCaptureReporter(pidSet map[int]bool, comms []string, cgroup string, cont
 		sym:          newNativeSymbolizer(),
 		tlStackIDs:   make(map[string]uint32),
 		tlFirst:      true,
+		selfPID:      os.Getpid(),
+		keepSelf:     pidSet[os.Getpid()] || (len(includeSelf) > 0 && includeSelf[0]),
 	}
 	// Fail fast on unwritable output locations BEFORE loading eBPF and waiting.
 	// Probe via a temporary file so an existing --output file is never truncated
@@ -231,6 +235,11 @@ func (r *captureReporter) readCgroup(pid int) (string, error) {
 }
 
 func (r *captureReporter) match(meta *samples.TraceEventMeta) bool {
+	// Never let the profiler's own runtime/GC/collector overhead pollute the
+	// captured profile unless the user explicitly asked for our PID.
+	if r.selfPID != 0 && int(meta.PID) == r.selfPID && !r.keepSelf {
+		return false
+	}
 	exe := meta.ExecutablePath.String()
 	if r.process != "" && exe == "" {
 		if link, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", int(meta.PID))); err == nil {
@@ -568,18 +577,12 @@ func main() {
 	usage := `Usage: profile-capture [options]
 
 Examples:
-  ./profile-capture --pid 1234 --output pid.collapsed
-  ./profile-capture --pid 1234 --freq 299 --output pid299.collapsed
-  ./profile-capture --container-id a1b2c3d4e5f6 --output container.collapsed
-  ./profile-capture --cgroup 'pod6a96cb0b' --output pod.collapsed
-  ./profile-capture --t-comm 'php*' --output php.collapsed --jsonl php.jsonl
-  ./profile-capture --process php --output php.collapsed
-  ./profile-capture --t-comm 'php*' --process php --output php.collapsed
-  ./profile-capture --process php -j php.jsonl --output php.collapsed
-  ./profile-capture --tui php.collapsed -s g
+  ./profile-capture -p 12345 -o pid.collapsed
+  ./profile-capture -cid a1b2c3d4e5f6 -o container.collapsed
+  ./profile-capture -C 'pod6a96cb0b' -o pod.collapsed
+  ./profile-capture --t-comm 'php*' --process php -o php.collapsed
+  ./profile-capture --tui php.collapsed
   ./profile-capture --svg php.svg php.collapsed
-  ./profile-capture --svg php.svg php.collapsed --color-scheme grafana
-  ./profile-capture --svg php.svg php.collapsed -s f
 
 Filters:
   --pid, -p <LIST>             PID/TID list (comma-separated)
@@ -593,14 +596,15 @@ Run / Output:
   --output, -o <FILE>          folded stacks (default profile.collapsed; adds .1 before ext if exists)
   --jsonl, -j <FILE>           also write per-sample JSONL events (optional)
   --freq, -F <HZ>              sampling frequency in Hz (default 99, alias: --samples-per-second)
-  --no-kernel-version-check    skip kernel version check
+  --include-self, -incs        include the profiler's own process in whole-system capture
+  --no-kernel-version-check, -nokvc  skip kernel version check
   --verbose, -v                debug logging
   --help, -h                   show this help
 
 View:
   --tui, -T <FILE.collapsed>   open a saved .collapsed file in interactive TUI viewer
-  --svg <OUT.svg> <FILE>       export an interactive SVG flamegraph (adds .1 before .svg if exists)
-  --color-scheme, -s <NAME>    flamegraph colors for --tui / --svg: fire (default, f) or grafana (g)
+  --svg, -S <OUT.svg> <FILE>   export an interactive SVG flamegraph (adds .1 before .svg if exists)
+  --color-scheme, -cs <NAME>   flamegraph colors for --tui / --svg: fire (default, f) or grafana (g)
 
   TUI timeline keys (active when companion <file>.tl exists alongside .collapsed):
     1/2/3        set move step size: coarse (~T/50, default) / standard (~T/200) / fine (10ms)
@@ -648,6 +652,7 @@ View:
 		samplesPerSec int
 		noKernelCheck bool
 		verbose       bool
+		includeSelf   bool
 	)
 
 	// Filters
@@ -665,9 +670,9 @@ View:
 	flag.StringVar(&tuiFile, "tui", "", "open a .collapsed file in TUI viewer")
 	flag.StringVar(&tuiFile, "T", "", "alias for --tui")
 	flag.StringVar(&svgOut, "svg", "", "export interactive SVG flamegraph to file (pass .collapsed as argument)")
+	flag.StringVar(&svgOut, "S", "", "alias for --svg")
 	flag.StringVar(&colorScheme, "color-scheme", "fire", "flamegraph color scheme: fire (or f) / grafana (or g)")
-	flag.StringVar(&colorScheme, "s", "fire", "alias for --color-scheme")
-	flag.StringVar(&colorScheme, "scheme", "fire", "alias for --color-scheme")
+	flag.StringVar(&colorScheme, "cs", "fire", "alias for --color-scheme")
 
 	// Run
 	flag.Var(durationValue{&duration}, "duration", "capture duration")
@@ -676,6 +681,9 @@ View:
 	flag.IntVar(&samplesPerSec, "F", 99, "alias for --freq")
 	flag.IntVar(&samplesPerSec, "samples-per-second", 99, "alias for --freq")
 	flag.BoolVar(&noKernelCheck, "no-kernel-version-check", false, "disable kernel version check")
+	flag.BoolVar(&noKernelCheck, "nokvc", false, "alias for --no-kernel-version-check")
+	flag.BoolVar(&includeSelf, "include-self", false, "include the profiler's own process in whole-system capture")
+	flag.BoolVar(&includeSelf, "incs", false, "alias for --include-self")
 
 	// Output
 	flag.StringVar(&output, "output", "profile.collapsed", "folded stack output file")
@@ -693,7 +701,7 @@ View:
 
 	if svgOut != "" || tuiFile != "" {
 		if _, err := profiletui.ParseColorSchemeStrict(colorScheme); err != nil {
-			log.Fatalf("invalid --color-scheme / -s: %v", err)
+			log.Fatalf("invalid --color-scheme / -cs: %v", err)
 		}
 	}
 
@@ -786,7 +794,7 @@ View:
 		}
 	}
 
-	rep, err := newCaptureReporter(pidSet, comms, cgroup, containerIDList, process, output, raw)
+	rep, err := newCaptureReporter(pidSet, comms, cgroup, containerIDList, process, output, raw, includeSelf)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -813,9 +821,13 @@ View:
 		cfg.CGPrefilter = ptr(tracer.BuildCGPrefilterConfig(cgroup, containerIDList))
 		log.Printf("kernel cgroup prefilter enabled: cgroup=%q containers=%d flags=%d", cgroup, len(containerIDList), cfg.CGPrefilter.Flags)
 	}
+	keepSelfPID := pidSet[os.Getpid()] || includeSelf
 	if hasFilter {
 		cfg.PIDFilter = func(pid, tid libpf.PID) bool {
 			p, t := int(pid), int(tid)
+			if p == os.Getpid() && !keepSelfPID {
+				return false
+			}
 			if len(pidSet) > 0 && pidSet[p] {
 				return true
 			}
@@ -837,6 +849,12 @@ View:
 			return matchPIDInfo(p, t, nil, comms, cgroup, containerIDList, process, comm, procName, exeBase, rep.readCgroup)
 		}
 		cfg.InitialSyncPIDs = collectMatchingPIDs(rep)
+	} else if !keepSelfPID {
+		// Whole-system capture: skip our own PID in PID sync notifications so
+		// the profiler never profiles itself (its own Go runtime/GC overhead
+		// would otherwise dominate idle hosts).
+		cfg.PIDFilter = func(pid, tid libpf.PID) bool { return int(pid) != os.Getpid() }
+		log.Printf("whole-system capture: excluding profiler's own PID %d (use --include-self to include it)", os.Getpid())
 	}
 	// FilterErrorFrames is controlled by SendErrorFrames on collector/config.Config.
 	cfg.SendErrorFrames = false

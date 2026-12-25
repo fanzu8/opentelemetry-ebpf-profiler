@@ -26,12 +26,12 @@ func TestCLIShortFlagsAndColorScheme(t *testing.T) {
 		return string(out), err
 	}
 
-	// 1. -s shorthand with g / grafana and f / fire produce different SVG colors
+	// 1. -cs shorthand with g / grafana and f / fire produce different SVG colors
 	outF := filepath.Join(dir, "f.svg")
 	outG := filepath.Join(dir, "g.svg")
-	out, err := runMain("--svg", outF, col, "-s", "f")
+	out, err := runMain("--svg", outF, col, "-cs", "f")
 	require.NoError(t, err, out)
-	out, err = runMain("--svg", outG, col, "-s", "g")
+	out, err = runMain("--svg", outG, col, "-cs", "g")
 	require.NoError(t, err, out)
 	require.Contains(t, out, "wrote")
 
@@ -39,7 +39,7 @@ func TestCLIShortFlagsAndColorScheme(t *testing.T) {
 	require.NoError(t, err)
 	sg, err := os.ReadFile(outG)
 	require.NoError(t, err)
-	require.NotEqual(t, string(sf), string(sg), "-s f and -s g must produce different SVG content")
+	require.NotEqual(t, string(sf), string(sg), "-cs f and -cs g must produce different SVG content")
 
 	// Extract flamegraph node fill colors (<g class="fnode">) from both SVGs.
 	fillsOf := func(s string) map[string]bool {
@@ -68,8 +68,8 @@ func TestCLIShortFlagsAndColorScheme(t *testing.T) {
 	require.LessOrEqual(t, overlap, len(mf)/2, "fire vs grafana flamegraph fills must differ (mf=%v, mg=%v)", mf, mg)
 
 	// 2. Invalid color scheme value must exit non-zero with clear error
-	_, err = runMain("--svg", filepath.Join(dir, "bad.svg"), col, "-s", "rainbow")
-	require.Error(t, err, "invalid -s value must cause non-zero exit")
+	_, err = runMain("--svg", filepath.Join(dir, "bad.svg"), col, "-cs", "rainbow")
+	require.Error(t, err, "invalid -cs value must cause non-zero exit")
 
 	// 3. Verify -P and -j flags are registered and accepted by reorderFlagsFirst + flag package
 	// Test reorderFlagsFirst moves -P and -j (with their values) before positional args.
@@ -79,8 +79,19 @@ func TestCLIShortFlagsAndColorScheme(t *testing.T) {
 	_ = flag.String("jsonl", "", "")
 	_ = flag.String("j", "", "")
 	_ = flag.Bool("tui", false, "")
+	_ = flag.String("svg", "", "")
+	_ = flag.String("S", "", "")
+	_ = flag.String("color-scheme", "", "")
+	_ = flag.String("cs", "", "")
+	_ = flag.Bool("include-self", false, "")
+	_ = flag.Bool("incs", false, "")
+	_ = flag.Bool("no-kernel-version-check", false, "")
+	_ = flag.Bool("nokvc", false, "")
 	reordered := reorderFlagsFirst([]string{"input.collapsed", "-P", "php", "-j", "ev.jsonl", "--process", "nginx"})
 	require.Equal(t, []string{"-P", "php", "-j", "ev.jsonl", "--process", "nginx", "input.collapsed"}, reordered)
+	// New shorthands: -cs takes a value, -S takes a value, -incs/-nokvc are booleans.
+	reordered2 := reorderFlagsFirst([]string{"in.collapsed", "-cs", "g", "-S", "out.svg", "-incs", "-nokvc"})
+	require.Equal(t, []string{"-cs", "g", "-S", "out.svg", "-incs", "-nokvc", "in.collapsed"}, reordered2)
 }
 
 func TestMainHelperProcess(t *testing.T) {

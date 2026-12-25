@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 )
 
 func TestNewCaptureReporterOutputPreflight(t *testing.T) {
@@ -36,6 +38,45 @@ func TestNewCaptureReporterOutputPreflight(t *testing.T) {
 	// Output path is an existing directory -> preflight write probe fails.
 	_, err = newCaptureReporter(nil, nil, "", nil, "", dir, "")
 	require.Error(t, err)
+}
+
+func TestCaptureReporterExcludesSelfByDefault(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "self.collapsed")
+	rep, err := newCaptureReporter(nil, nil, "", nil, "", out, "")
+	require.NoError(t, err)
+	defer rep.sym.close()
+
+	require.Equal(t, os.Getpid(), rep.selfPID)
+	require.False(t, rep.keepSelf)
+	meta := &samples.TraceEventMeta{}
+	meta.PID = libpf.PID(os.Getpid())
+	meta.TID = libpf.PID(os.Getpid())
+	meta.Comm = libpf.Intern("profile-capture")
+	meta.ProcessName = libpf.Intern("profile-capture")
+	require.False(t, rep.match(meta), "whole-system capture must exclude profiler's own PID")
+
+	// Different PID passes match in whole-system mode.
+	meta2 := &samples.TraceEventMeta{}
+	meta2.PID = libpf.PID(os.Getpid() + 1)
+	meta2.TID = libpf.PID(os.Getpid() + 1)
+	meta2.Comm = libpf.Intern("python3")
+	meta2.ProcessName = libpf.Intern("python3")
+	require.True(t, rep.match(meta2))
+
+	// Explicit --pid <self> keeps self capture enabled.
+	repSelf, err := newCaptureReporter(map[int]bool{os.Getpid(): true}, nil, "", nil, "", filepath.Join(dir, "keep.collapsed"), "")
+	require.NoError(t, err)
+	defer repSelf.sym.close()
+	require.True(t, repSelf.keepSelf)
+	require.True(t, repSelf.match(meta), "explicit --pid self must keep self samples")
+
+	// --include-self includes our own process in whole-system capture.
+	repInc, err := newCaptureReporter(nil, nil, "", nil, "", filepath.Join(dir, "inc.collapsed"), "", true)
+	require.NoError(t, err)
+	defer repInc.sym.close()
+	require.True(t, repInc.keepSelf)
+	require.True(t, repInc.match(meta), "--include-self must keep self samples")
 }
 
 func TestReserveUniquePathSuffix(t *testing.T) {
